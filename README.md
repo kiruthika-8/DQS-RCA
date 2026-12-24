@@ -19,23 +19,22 @@ https://drive.google.com/file/d/1u7nbJ9GvDBjn0Wacl6zUmloCfh2UtxTQ/view?usp=shari
 
 ## End-to-End Agentic Workflow
 
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│               LIVE 3-STAGE PAYMENT DATA PLATFORM (SIMULATED)               │
-│  payment_gateway_api ──► raw_payments ──► stg_payments ──► mart_merchant   │
-│     (deployments.json)    (etl_logs.jsonl)  (pipeline_runs)  (lineage.json)│
-└───────────────────────────────┬──────────────────────────────┬─────────────┘
-                                │ Read-Only Telemetry          │ Metric Drift
-┌───────────────────────────────▼──────────────────────────────▼─────────────┐
-│                STRICT READ-ONLY EXECUTION BOUNDARY (0 WRITES)              │
-│                                                                            │
-│  [1. OBSERVE & DETECT]      [2. INVESTIGATE UPSTREAM]     [3. DIAGNOSE]    │
-│   Polars Observer            CrewAI Investigator          CrewAI + Pydantic│
-│   • Rolling baselines   ──►  • get_lineage            ──►  • What/Where/Why│
-│   • Null/Dupe/Lag SLA        • query_db_readonly (?mode=ro)• Verbatim Proof│
-│   • Emits AbnormalSignal     • search_logs_readonly        • Ruled-Out List│
-│                              • get_recent_deployments      • Calibrated %  │
-└───────────────────────────────┬──────────────────────────────┬─────────────┘
-                                ▼                              ▼
-                  Immutable Audit Trail              Incident Command Center
-                  (readonly_audit.jsonl)             (JSON / Markdown Export)
+```mermaid
+flowchart TD
+    P["<b>Live 3-Stage Payment Data Platform (Simulated)</b><br/>payment_gateway_api ➔ raw_payments ➔ stg_payments ➔ mart_merchant_summary"]
+
+    subgraph RO[" Strict Read-Only Execution Boundary (0 Writes)"]
+        S1["<b>1. Observe & Detect — Polars Observer</b><br/>Rolling baselines • Null / Dupe / Lag SLA ➔ Emits AbnormalSignal"]
+        S2["<b>2. Investigate Upstream — CrewAI Investigator</b><br/>get_lineage • query_db_readonly (?mode=ro)<br/>search_logs_readonly • get_recent_deployments"]
+        S3["<b>3. Diagnose — CrewAI + Pydantic</b><br/>What / Where / Why • Verbatim Proof • Ruled-Out List • Calibrated %"]
+
+        S1 --> S2 --> S3
+    end
+
+    P -- "Metric Drift" --> S1
+    P -. "Read-Only Telemetry<br/>(deployments.json, etl_logs.jsonl, pipeline_runs, lineage.json)" .-> S2
+
+    S2 --> AUDIT["<b>Immutable Audit Trail</b><br/>readonly_audit.jsonl"]
+    S3 --> UI["<b>Incident Command Center</b><br/>JSON / Markdown Export"]
+```
+
