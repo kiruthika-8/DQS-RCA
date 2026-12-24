@@ -19,22 +19,10 @@ https://drive.google.com/file/d/1u7nbJ9GvDBjn0Wacl6zUmloCfh2UtxTQ/view?usp=shari
 
 ## End-to-End Agentic Workflow
 
-```mermaid
-flowchart TD
-    P["<b>Live 3-Stage Payment Data Platform (Simulated)</b><br/>payment_gateway_api ➔ raw_payments ➔ stg_payments ➔ mart_merchant_summary"]
+<img width="600" height="480" alt="image" src="https://github.com/user-attachments/assets/96ba45ea-e114-4c01-854e-eecb7cb34786" />
 
-    subgraph RO[" Strict Read-Only Execution Boundary (0 Writes)"]
-        S1["<b>1. Observe & Detect — Polars Observer</b><br/>Rolling baselines • Null / Dupe / Lag SLA ➔ Emits AbnormalSignal"]
-        S2["<b>2. Investigate Upstream — CrewAI Investigator</b><br/>get_lineage • query_db_readonly (?mode=ro)<br/>search_logs_readonly • get_recent_deployments"]
-        S3["<b>3. Diagnose — CrewAI + Pydantic</b><br/>What / Where / Why • Verbatim Proof • Ruled-Out List • Calibrated %"]
+## Authors
 
-        S1 --> S2 --> S3
-    end
+Kiruthika C G ,Visagan G
 
-    P -- "Metric Drift" --> S1
-    P -. "Read-Only Telemetry<br/>(deployments.json, etl_logs.jsonl, pipeline_runs, lineage.json)" .-> S2
-
-    S2 --> AUDIT["<b>Immutable Audit Trail</b><br/>readonly_audit.jsonl"]
-    S3 --> UI["<b>Incident Command Center</b><br/>JSON / Markdown Export"]
-```
 
