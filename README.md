@@ -4,18 +4,39 @@
 
 ---
 
-## Problem Statement & Purpose
+## Core Idea
 
-When a live data pipeline breaks, monitoring tools only alert on downstream symptoms (for example, *"Null amount rate in `mart_merchant_summary` spiked to 90%"*). Engineers lose hours jumping across SQL warehouses, lineage DAGs, ETL service logs, and deployment history to locate the true origin. At the same time, giving an AI agent write access to production databases creates unacceptable data-corruption risk.
+* **Symptoms ≠ Root Cause:** Downstream dashboard anomalies usually start upstream (API schema changes, Kafka retry storms, or ETL config bugs).
+* **Safe by Architecture, Not Prompting:** Giving an AI agent write access to production is unsafe. Every agent in DQS-RCA is strictly read-only, and no write tools exist anywhere in the agent toolset.
+* **Verify Before Asking a Human to Approve:** Instead of handing engineers an untested text suggestion, DQS-RCA clones the database via a read-only connection into a temporary sandbox, verifies that the fix restores every metric, destroys the clone, and proves via SHA-256 hashes that the live system was never touched.
 
-**DQS-RCA** automates cross-system incident triage in ~25 seconds with:
-- **Zero mutation risk** enforced at both the application and database-engine layers.
-- **Verbatim forensic evidence** attached to every claim (exact SQL queries, log excerpts, deployment diffs).
-- **Deterministic confidence calibration** grounded in the number of independent corroborating sources.
+---
+## What the Prototype Does
+
+1. **Observe & Detect (`core/detector.py`)**
+   * Reads the live 3-stage payment pipeline (`raw_payments → stg_payments → mart_merchant_summary`) via Polars in read-only mode.
+   * Tracks rolling batch baselines (row volume, null rate, duplicate rate, freshness lag) and emits typed Pydantic `AbnormalSignal` alerts on breach.
+
+2. **Read-Only Root Cause Diagnosis (`agents/crew_agents.py`)**
+   * **Agent 1 (Investigator):** Queries only 4 guarded read-only tools (`get_lineage`, `query_db_readonly`, `search_logs_readonly`, `get_recent_deployments`).
+   * **Agent 2 (Diagnostician, `tools=[]`):** Produces a structured `DiagnosisReport` with **What**, **Where**, **Why**, verbatim evidence excerpts, ruled-out hypotheses, and a **deterministic confidence score** calibrated against audit-verified sources:
+     * `≥ 3 sources` → **High (`85% – 96%`)**
+     * `2 sources` → **Medium (`65% – 84%`)**
+     * `1 source` → **Low (`35% – 64%`)**
+     * `0 sources` → **Low (`15% – 34%`)**
+
+3. **Remediation Package + Shadow Snapshot Dry-Run (`core/dryrun_sandbox.py`)**
+   * **Agent 3 (Remediation Architect, `tools=[]`):** Generates a proposal-only remediation plan containing ordered human steps, patch diff preview, **Risks & Mitigations**, **Impact Assessment**, **Validation Approach**, and **Rollback Considerations**.
+   * **Shadow Dry-Run Sandbox:** Clones `platform.db` using SQLite's read-only URI (`?mode=ro`) into an ephemeral OS temp directory, replays the fix on the clone, verifies 5 quantitative assertions (row counts, null rate `< 1%`, `0%` duplicates, revenue reconciliation, live DB hash match), and deletes the clone immediately.
+
+4. **Hard Stop at Human Approval Gate (`app.py`)**
+   * Always terminates with `changes_applied = False` and `stopped_at_human_gate = True`.
+   * Displays a **Before vs. After SHA-256 Integrity Table** across all 4 investigated surfaces (`platform.db`, `lineage.json`, `etl_logs.jsonl`, `deployments.json`).
+   * Lets reviewers log decisions (`APPROVED_FOR_MANUAL_EXECUTION`, `CHANGES_REQUESTED`, `REJECTED`) to a separate `approval_decisions.jsonl` ledger and export the full **Approval Package** (`.json`), **CAB Brief** (`.md`), and **Audit Trail** (`.json`).
 
 ---
 ## Demo
-https://drive.google.com/file/d/1u7nbJ9GvDBjn0Wacl6zUmloCfh2UtxTQ/view?usp=sharing
+https://drive.google.com/file/d/1U7h8_hw4_ADWDRLcfoWjOzBnc0DHsBEC/view?usp=sharing
 
 ## End-to-End Agentic Workflow
 
