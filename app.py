@@ -3,57 +3,66 @@ from __future__ import annotations
 import html
 import json
 import time
-from datetime import datetime
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from agents.crew_agents import analyze_quality, run_rca_investigation
-from core.data_processor import load_data, profile_data
+from agents.crew_agents import run_rca_and_approval_package
 from core.detector import observe_platform
-from core.expectations import validate_data
 from core.platform_sim import (
     DEPLOYMENTS_PATH,
     LINEAGE_PATH,
     init_platform,
     run_next_batch,
 )
-from core.readonly_tools import get_audit_log, run_write_block_self_test
-from core.schemas import DatasetInfo, QualityResult
-from core.scoring import calculate_score, get_category
+from core.readonly_tools import (
+    get_approval_decisions,
+    get_audit_log,
+    record_approval_decision,
+    run_write_block_self_test,
+)
+from core.schemas import ApprovalPackage
 
 
 st.set_page_config(
-    page_title="DQS-AI | Read-Only Data Platform RCA & Quality Studio",
+    page_title="DQS-RCA | Read-Only Data Platform RCA & Approval Gate",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 
+# ---------------------------------------------------------------------------
+# Design System CSS (Dark Incident Command Center Theme)
+# ---------------------------------------------------------------------------
+
 def inject_custom_css() -> None:
     st.markdown(
         """
         <style>
-        /* Layout refinement */
+        .stApp {
+            background: radial-gradient(circle at 12% 0%, #13203d 0%, #090e1a 48%, #070b14 100%);
+            color: #e2e8f0;
+        }
         .block-container {
-            padding-top: 2rem;
+            padding-top: 1.5rem;
             padding-bottom: 3rem;
-            max-width: 1280px;
+            max-width: 1320px;
+        }
+        [data-testid="stSidebar"] {
+            background-color: #0b1222;
+            border-right: 1px solid #1e293b;
         }
 
-        /* Brand Header Banner */
-        .hero-banner {
-            padding: 1.5rem 1.75rem;
-            border-radius: 14px;
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            background: linear-gradient(
-                135deg,
-                rgba(37, 99, 235, 0.14) 0%,
-                rgba(15, 23, 42, 0.04) 100%
-            );
-            margin-bottom: 1.5rem;
+        /* Hero Header */
+        .hero-shell {
+            padding: 1.35rem 1.65rem;
+            border-radius: 16px;
+            border: 1px solid rgba(56, 189, 248, 0.22);
+            background: linear-gradient(135deg, rgba(15, 29, 58, 0.92) 0%, rgba(11, 18, 34, 0.95) 100%);
+            box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
+            margin-bottom: 1.15rem;
         }
         .hero-row {
             display: flex;
@@ -63,164 +72,185 @@ def inject_custom_css() -> None:
             gap: 0.75rem;
         }
         .hero-title {
-            font-size: 1.85rem;
-            font-weight: 700;
-            margin: 0;
-            letter-spacing: -0.02em;
-        }
-        .hero-subtitle {
-            font-size: 0.96rem;
-            opacity: 0.8;
-            margin-top: 0.35rem;
-            margin-bottom: 0;
-        }
-
-        /* Metric & Summary Cards */
-        .kpi-card {
-            padding: 1.15rem 1.25rem;
-            border-radius: 12px;
-            border: 1px solid rgba(148, 163, 184, 0.2);
-            background: rgba(148, 163, 184, 0.06);
-            height: 100%;
-        }
-        .kpi-label {
-            font-size: 0.8rem;
-            text-transform: uppercase;
-            letter-spacing: 0.06em;
-            opacity: 0.72;
-            margin-bottom: 0.35rem;
-        }
-        .kpi-value {
-            font-size: 1.7rem;
-            font-weight: 700;
-            line-height: 1.2;
-        }
-        .kpi-sub {
-            font-size: 0.82rem;
-            opacity: 0.75;
-            margin-top: 0.35rem;
-        }
-
-        /* Status Pills */
-        .status-pill {
-            display: inline-block;
-            padding: 0.22rem 0.7rem;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            letter-spacing: 0.02em;
-        }
-        .pill-excellent {
-            background: rgba(16, 185, 129, 0.16);
-            color: #10B981;
-            border: 1px solid rgba(16, 185, 129, 0.35);
-        }
-        .pill-good {
-            background: rgba(59, 130, 246, 0.16);
-            color: #3B82F6;
-            border: 1px solid rgba(59, 130, 246, 0.35);
-        }
-        .pill-fair {
-            background: rgba(245, 158, 11, 0.16);
-            color: #F59E0B;
-            border: 1px solid rgba(245, 158, 11, 0.35);
-        }
-        .pill-critical {
-            background: rgba(239, 68, 68, 0.16);
-            color: #EF4444;
-            border: 1px solid rgba(239, 68, 68, 0.35);
-        }
-
-        /* Score Hero Card */
-        .score-card {
-            padding: 1.5rem;
-            border-radius: 14px;
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            background: rgba(148, 163, 184, 0.05);
-            margin-bottom: 1rem;
-        }
-        .score-number {
-            font-size: 3rem;
+            font-size: 1.68rem;
             font-weight: 800;
-            line-height: 1;
-            margin: 0.4rem 0;
+            color: #f8fafc;
+            letter-spacing: -0.02em;
+            margin: 0;
         }
-
-        /* Dimension Card */
-        .dim-card {
-            padding: 0.9rem 1rem;
-            border-radius: 10px;
-            border: 1px solid rgba(148, 163, 184, 0.18);
-            background: rgba(148, 163, 184, 0.04);
-            margin-bottom: 0.65rem;
-        }
-        .dim-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 0.45rem;
-            font-weight: 600;
+        .hero-sub {
             font-size: 0.92rem;
-        }
-        .dim-bar-track {
-            width: 100%;
-            height: 7px;
-            border-radius: 999px;
-            background: rgba(148, 163, 184, 0.2);
-            overflow: hidden;
-        }
-        .dim-bar-fill {
-            height: 100%;
-            border-radius: 999px;
+            color: #94a3b8;
+            margin-top: 0.28rem;
         }
 
-        /* Step / Onboarding Cards */
-        .step-card {
-            padding: 1.25rem;
-            border-radius: 12px;
-            border: 1px solid rgba(148, 163, 184, 0.2);
-            background: rgba(148, 163, 184, 0.05);
-            height: 100%;
-        }
-        .step-num {
+        /* Pills */
+        .pill {
             display: inline-flex;
             align-items: center;
-            justify-content: center;
-            width: 28px;
-            height: 28px;
-            border-radius: 50%;
-            background: rgba(59, 130, 246, 0.18);
-            color: #3B82F6;
+            gap: 0.35rem;
+            padding: 0.24rem 0.72rem;
+            border-radius: 999px;
+            font-size: 0.74rem;
             font-weight: 700;
-            font-size: 0.85rem;
-            margin-bottom: 0.6rem;
+            letter-spacing: 0.03em;
+            white-space: nowrap;
+        }
+        .pill-green {
+            background: rgba(16, 185, 129, 0.14);
+            color: #34d399;
+            border: 1px solid rgba(52, 211, 153, 0.42);
+        }
+        .pill-blue {
+            background: rgba(56, 189, 248, 0.14);
+            color: #38bdf8;
+            border: 1px solid rgba(56, 189, 248, 0.42);
+        }
+        .pill-amber {
+            background: rgba(245, 158, 11, 0.15);
+            color: #fbbf24;
+            border: 1px solid rgba(251, 191, 36, 0.45);
+        }
+        .pill-red {
+            background: rgba(239, 68, 68, 0.16);
+            color: #f87171;
+            border: 1px solid rgba(248, 113, 113, 0.45);
+        }
+        .pill-purple {
+            background: rgba(168, 85, 247, 0.15);
+            color: #c084fc;
+            border: 1px solid rgba(192, 132, 252, 0.42);
         }
 
-        /* AI Insights & RCA Cards */
-        .ai-panel {
-            padding: 1.4rem 1.6rem;
-            border-radius: 12px;
-            border: 1px solid rgba(59, 130, 246, 0.3);
-            background: rgba(59, 130, 246, 0.06);
+        /* 4-Stage Workflow Stepper */
+        .stepper-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 0.65rem;
+            margin-bottom: 1.2rem;
         }
-        .signal-banner {
-            padding: 1.15rem 1.35rem;
-            border-radius: 12px;
-            border: 1px solid rgba(239, 68, 68, 0.45);
-            background: rgba(239, 68, 68, 0.08);
-            margin-bottom: 1rem;
+        .step-box {
+            padding: 0.72rem 0.9rem;
+            border-radius: 11px;
+            border: 1px solid #1e293b;
+            background: rgba(15, 23, 42, 0.72);
         }
-        .diag-card {
-            padding: 1.1rem 1.3rem;
+        .step-done {
+            border-color: rgba(16, 185, 129, 0.48);
+            background: rgba(16, 185, 129, 0.09);
+        }
+        .step-alert {
+            border-color: rgba(239, 68, 68, 0.55);
+            background: rgba(239, 68, 68, 0.10);
+        }
+        .step-gate {
+            border-color: rgba(245, 158, 11, 0.58);
+            background: rgba(245, 158, 11, 0.10);
+        }
+        .step-kicker {
+            font-size: 0.7rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.07em;
+            color: #94a3b8;
+        }
+        .step-name {
+            font-size: 0.92rem;
+            font-weight: 700;
+            color: #f8fafc;
+            margin-top: 0.14rem;
+        }
+        .step-state {
+            font-size: 0.75rem;
+            color: #cbd5e1;
+            margin-top: 0.18rem;
+        }
+
+        /* KPI & Surface Cards */
+        .kpi-card {
+            padding: 1.02rem 1.18rem;
             border-radius: 12px;
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            background: rgba(148, 163, 184, 0.05);
-            margin-bottom: 0.85rem;
+            border: 1px solid #1e293b;
+            background: rgba(15, 23, 42, 0.82);
             height: 100%;
         }
-        .diag-text {
-            font-size: 0.94rem;
+        .kpi-breach {
+            border-color: rgba(239, 68, 68, 0.55);
+            background: linear-gradient(180deg, rgba(127, 29, 29, 0.22) 0%, rgba(15, 23, 42, 0.92) 100%);
+        }
+        .kpi-label {
+            font-size: 0.72rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.07em;
+            color: #94a3b8;
+            margin-bottom: 0.28rem;
+        }
+        .kpi-val {
+            font-size: 1.62rem;
+            font-weight: 800;
+            color: #f8fafc;
+            line-height: 1.15;
+        }
+        .kpi-sub {
+            font-size: 0.79rem;
+            color: #94a3b8;
+            margin-top: 0.30rem;
+        }
+
+        /* Diagnosis & Remediation Cards */
+        .surface-card {
+            padding: 1.08rem 1.25rem;
+            border-radius: 12px;
+            border: 1px solid #22304a;
+            background: rgba(15, 23, 42, 0.84);
+            margin-bottom: 0.8rem;
+            height: 100%;
+        }
+        .accent-left-cyan { border-left: 4px solid #38bdf8; }
+        .accent-left-amber { border-left: 4px solid #f59e0b; }
+        .accent-left-green { border-left: 4px solid #10b981; }
+        .accent-left-red { border-left: 4px solid #ef4444; }
+        .accent-left-purple { border-left: 4px solid #a855f7; }
+
+        .signal-box {
+            padding: 1.12rem 1.35rem;
+            border-radius: 12px;
+            border: 1px solid rgba(239, 68, 68, 0.55);
+            background: linear-gradient(135deg, rgba(127, 29, 29, 0.28) 0%, rgba(15, 23, 42, 0.88) 100%);
+            margin-bottom: 0.95rem;
+        }
+        .gate-box {
+            padding: 1.22rem 1.4rem;
+            border-radius: 14px;
+            border: 1.5px solid rgba(245, 158, 11, 0.62);
+            background: linear-gradient(135deg, rgba(120, 53, 15, 0.24) 0%, rgba(15, 23, 42, 0.92) 100%);
+            margin-bottom: 1rem;
+        }
+        .gate-box-approved {
+            border-color: rgba(16, 185, 129, 0.62);
+            background: linear-gradient(135deg, rgba(6, 78, 59, 0.26) 0%, rgba(15, 23, 42, 0.92) 100%);
+        }
+        .section-title {
+            font-size: 1.18rem;
+            font-weight: 800;
+            color: #f8fafc;
+            margin: 0.3rem 0 0.65rem 0;
+        }
+        .card-body {
+            font-size: 0.93rem;
+            color: #e2e8f0;
             line-height: 1.55;
+        }
+        .risk-card {
+            padding: 0.92rem 1.08rem;
+            border-radius: 10px;
+            border: 1px solid #25334d;
+            background: rgba(15, 23, 42, 0.88);
+            margin-bottom: 0.68rem;
+        }
+        @media (max-width: 900px) {
+            .stepper-grid { grid-template-columns: repeat(2, 1fr); }
         }
         </style>
         """,
@@ -228,33 +258,13 @@ def inject_custom_css() -> None:
     )
 
 
-def get_score_style(score: float) -> tuple[str, str, str]:
-    """Return (status_label, hex_color, css_pill_class) for a 0-100 score."""
-    if score >= 90:
-        return "Excellent", "#10B981", "pill-excellent"
-    if score >= 75:
-        return "Good", "#3B82F6", "pill-good"
-    if score >= 60:
-        return "Needs Attention", "#F59E0B", "pill-fair"
-    return "Critical", "#EF4444", "pill-critical"
-
-
-def get_confidence_style(level: str) -> tuple[str, str]:
-    """Return (hex_color, css_pill_class) for High/Medium/Low confidence."""
-    mapping = {
-        "High": ("#10B981", "pill-excellent"),
-        "Medium": ("#F59E0B", "pill-fair"),
-        "Low": ("#EF4444", "pill-critical"),
-    }
-    return mapping.get(level, ("#3B82F6", "pill-good"))
-
-
-def render_kpi_card(label: str, value: str, subtext: str = "") -> None:
+def render_kpi(label: str, value: str, subtext: str, breach: bool = False) -> None:
+    cls = "kpi-card kpi-breach" if breach else "kpi-card"
     st.markdown(
         f"""
-        <div class="kpi-card">
+        <div class="{cls}">
             <div class="kpi-label">{html.escape(label)}</div>
-            <div class="kpi-value">{html.escape(value)}</div>
+            <div class="kpi-val">{html.escape(value)}</div>
             <div class="kpi-sub">{html.escape(subtext)}</div>
         </div>
         """,
@@ -262,289 +272,322 @@ def render_kpi_card(label: str, value: str, subtext: str = "") -> None:
     )
 
 
-def build_dimension_chart(scores: dict) -> alt.LayerChart:
-    chart_df = pd.DataFrame(
+def render_stepper(has_signal: bool, pkg: ApprovalPackage | None) -> None:
+    if pkg is not None:
+        s1_cls, s1_st = "step-box step-done", "✓ Anomaly captured"
+        s2_cls, s2_st = (
+            "step-box step-done",
+            f"✓ {pkg.diagnosis.confidence_level} ({int(pkg.diagnosis.confidence_score * 100)}%)",
+        )
+        if pkg.dry_run is not None:
+            dry_tag = "Shadow dry-run PASSED" if pkg.dry_run.overall_passed else "Shadow dry-run FAILED"
+            s3_cls = "step-box step-done" if pkg.dry_run.overall_passed else "step-box step-alert"
+            s3_st = f"✓ Plan ready • {dry_tag}"
+        else:
+            s3_cls, s3_st = "step-box step-done", "✓ Risks, impact & rollback ready"
+
+        if pkg.status == "AWAITING_HUMAN_APPROVAL":
+            s4_cls, s4_st = "step-box step-gate", "🛑 Halted — awaiting human"
+        elif pkg.status == "APPROVED_FOR_MANUAL_EXECUTION":
+            s4_cls, s4_st = "step-box step-done", "✓ Approved (manual execution)"
+        else:
+            s4_cls, s4_st = "step-box step-alert", f"• {pkg.status.replace('_', ' ').title()}"
+    elif has_signal:
+        s1_cls, s1_st = "step-box step-alert", "▲ Active incident signal"
+        s2_cls, s2_st = "step-box", "Pending investigation"
+        s3_cls, s3_st = "step-box", "Pending diagnosis & dry-run"
+        s4_cls, s4_st = "step-box", "Gate armed (no write tools)"
+    else:
+        s1_cls, s1_st = "step-box step-done", "● Watching rolling baseline"
+        s2_cls, s2_st = "step-box", "Standby"
+        s3_cls, s3_st = "step-box", "Standby"
+        s4_cls, s4_st = "step-box", "Gate armed (no write tools)"
+
+    st.markdown(
+        f"""
+        <div class="stepper-grid">
+            <div class="{s1_cls}">
+                <div class="step-kicker">Stage 01</div>
+                <div class="step-name">Observe & Detect</div>
+                <div class="step-state">{html.escape(s1_st)}</div>
+            </div>
+            <div class="{s2_cls}">
+                <div class="step-kicker">Stage 02</div>
+                <div class="step-name">Read-Only Diagnosis</div>
+                <div class="step-state">{html.escape(s2_st)}</div>
+            </div>
+            <div class="{s3_cls}">
+                <div class="step-kicker">Stage 03</div>
+                <div class="step-name">Remediation & Dry-Run</div>
+                <div class="step-state">{html.escape(s3_st)}</div>
+            </div>
+            <div class="{s4_cls}">
+                <div class="step-kicker">Stage 04</div>
+                <div class="step-name">Human Approval Gate</div>
+                <div class="step-state">{html.escape(s4_st)}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def severity_pill_html(severity: str) -> str:
+    s = severity.strip().capitalize()
+    cls = {"High": "pill-red", "Medium": "pill-amber", "Low": "pill-green"}.get(s, "pill-blue")
+    return f'<span class="pill {cls}">{html.escape(s.upper())}</span>'
+
+
+def build_approval_markdown(pkg: ApprovalPackage) -> str:
+    sig = pkg.signal
+    d = pkg.diagnosis
+    r = pkg.remediation
+    lines = [
+        f"# DQS-RCA Change Approval Package — `{pkg.package_id}`",
+        f"_Created: {pkg.created_at} | Status: **{pkg.status}**_",
+        f"_Changes Applied by Agent: **`{pkg.changes_applied}`** | Stopped at Human Gate: **`{pkg.stopped_at_human_gate}`**_",
+        "",
+        "## 1. Abnormal Signal",
+        f"- **Signal ID:** `{sig.signal_id}` ({sig.severity.upper()})",
+        f"- **Table / Batch:** `{sig.table_name}` (Batch #{sig.batch_id})",
+        f"- **Metric:** `{sig.metric_name}` — Observed `{sig.observed_value}` (Expected `{sig.expected_range}`)",
+        "",
+        "## 2. Root Cause Diagnosis",
+        f"- **Confidence:** {d.confidence_level} ({d.confidence_score:.2f}) — {d.confidence_rationale}",
+        f"- **What Went Wrong:** {d.what_went_wrong}",
+        f"- **Where:** {d.where}",
+        f"- **Why:** {d.why}",
+        "",
+        "### Supporting Read-Only Evidence",
+    ]
+    for i, ev in enumerate(d.supporting_evidence, 1):
+        lines.extend(
+            [
+                f"- **Evidence #{i} [{ev.source.upper()}]** (`{ev.timestamp}`) — `{ev.tool_call}`",
+                f"  ```text\n  {ev.raw_excerpt}\n  ```",
+            ]
+        )
+    if d.ruled_out_hypotheses:
+        lines.append("\n### Ruled-Out Hypotheses")
+        for h in d.ruled_out_hypotheses:
+            lines.append(f"- {h}")
+
+    lines.extend(
         [
-            {
-                "Dimension": dim.replace("_", " ").title(),
-                "Score": round(float(val), 1),
-                "ScoreLabel": f"{float(val):.1f}%",
-                "Status": get_score_style(float(val))[0],
-            }
-            for dim, val in scores.items()
+            "",
+            "## 3. Remediation Recommendation (PROPOSAL ONLY — NOT APPLIED)",
+            f"- **Target Component:** `{r.target_component}`",
+            f"- **Summary:** {r.summary}",
+            "",
+            "### Proposed Human-Executable Steps",
+            *[f"{i}. {s}" for i, s in enumerate(r.proposed_steps, 1)],
+            "",
+            "### Proposed Patch Preview",
+            "```diff",
+            r.proposed_patch_preview,
+            "```",
+            "",
+            "### Risks & Mitigations",
+            "| Severity | Risk | Mitigation |",
+            "| :--- | :--- | :--- |",
+            *[f"| {rk.severity} | {rk.risk} | {rk.mitigation} |" for rk in r.risks],
+            "",
+            "### Impact Assessment",
+            f"- **Affected Systems:** {', '.join(r.impact.affected_systems)}",
+            f"- **Estimated Downtime:** {r.impact.estimated_downtime}",
+            f"- **Data Backfill Scope:** {r.impact.data_backfill_scope}",
+            f"- **Business Impact:** {r.impact.business_impact}",
+            "",
+            "### Validation Approach",
+            "- **Pre-Change Checks:**",
+            *[f"  - {c}" for c in r.validation_approach.pre_change_checks],
+            "- **Post-Change Checks:**",
+            *[f"  - {c}" for c in r.validation_approach.post_change_checks],
+            f"- **Success Criteria:** {r.validation_approach.success_criteria}",
+            "",
+            "### Rollback Considerations",
+            "- **Rollback Triggers:**",
+            *[f"  - {t}" for t in r.rollback_considerations.rollback_triggers],
+            "- **Rollback Steps:**",
+            *[f"{i}. {s}" for i, s in enumerate(r.rollback_considerations.rollback_steps, 1)],
+            f"- **Data Recovery Notes:** {r.rollback_considerations.data_recovery_notes}",
+            f"- **Estimated Rollback Time:** {r.rollback_considerations.estimated_rollback_time}",
         ]
     )
 
-    color_scale = alt.Scale(
-        domain=["Excellent", "Good", "Needs Attention", "Critical"],
-        range=["#10B981", "#3B82F6", "#F59E0B", "#EF4444"],
-    )
-
-    bars = (
-        alt.Chart(chart_df)
-        .mark_bar(cornerRadiusEnd=6, size=26)
-        .encode(
-            x=alt.X(
-                "Score:Q",
-                scale=alt.Scale(domain=[0, 112]),
-                axis=alt.Axis(title="Quality Score (%)", values=[0, 25, 50, 75, 100]),
-            ),
-            y=alt.Y(
-                "Dimension:N",
-                sort="-x",
-                axis=alt.Axis(title=None, labelFontSize=13, labelPadding=8),
-            ),
-            color=alt.Color("Status:N", scale=color_scale, legend=None),
-            tooltip=[
-                alt.Tooltip("Dimension:N", title="Dimension"),
-                alt.Tooltip("Score:Q", title="Score (%)", format=".1f"),
-                alt.Tooltip("Status:N", title="Status"),
-            ],
-        )
-    )
-
-    labels = bars.mark_text(align="left", dx=8, fontSize=12, fontWeight="bold").encode(
-        text="ScoreLabel:N"
-    )
-
-    return (bars + labels).properties(height=310).configure_view(strokeWidth=0)
-
-
-def build_markdown_report(
-    dataset_name: str,
-    profile: dict,
-    results: dict,
-    insights: str | None = None,
-) -> str:
-    score = float(results["overall_score"])
-    category = get_category(score)
-    rows = profile.get("rows", 0)
-    cols = profile.get("columns", 0)
-    dupes = profile.get("duplicate_rows", 0)
-    dupe_pct = (dupes / rows * 100) if rows else 0.0
-
-    lines = [
-        f"# DQS-AI Data Quality Report — {dataset_name}",
-        f"_Generated on {datetime.now().strftime('%Y-%m-%d %H:%M')}_",
-        "",
-        "## Executive Summary",
-        f"- **Overall Data Quality Score:** {score:.1f} / 100 ({category})",
-        f"- **Total Records:** {rows:,}",
-        f"- **Total Columns:** {cols:,}",
-        f"- **Duplicate Rows:** {dupes:,} ({dupe_pct:.2f}%)",
-        "",
-        "## Seven-Dimension Breakdown",
-        "| Dimension | Score | Status |",
-        "| :--- | :---: | :--- |",
-    ]
-
-    for dim, val in results["dimension_scores"].items():
-        status, _, _ = get_score_style(float(val))
-        lines.append(f"| {dim.replace('_', ' ').title()} | {float(val):.1f}% | {status} |")
-
-    if insights:
-        lines.extend(["", "## Agentic AI Recommendations", str(insights)])
-
-    return "\n".join(lines)
-
-
-def build_rca_markdown_report(signal, report) -> str:
-    lines = [
-        f"# DQS-AI Read-Only Root Cause Diagnosis — {report.signal_id}",
-        f"_Generated on {datetime.now().strftime('%Y-%m-%d %H:%M')}_",
-        "",
-        "## Signal Summary",
-        f"- **Table:** `{signal.table_name}` (Batch #{signal.batch_id})",
-        f"- **Metric:** `{signal.metric_name}` — Observed `{signal.observed_value}` (Expected `{signal.expected_range}`)",
-        f"- **Read-Only Verified:** `{report.read_only_verified}` ({report.tool_calls_executed} read-only tool calls)",
-        "",
-        "## Diagnosis",
-        f"- **Confidence:** {report.confidence_level} ({report.confidence_score:.2f}) — {report.confidence_rationale}",
-        f"- **What Went Wrong:** {report.what_went_wrong}",
-        f"- **Where:** {report.where}",
-        f"- **Why:** {report.why}",
-        "",
-        "## Supporting Read-Only Evidence",
-    ]
-    for idx, ev in enumerate(report.supporting_evidence, start=1):
+    if pkg.dry_run is not None:
+        dr = pkg.dry_run
         lines.extend(
             [
-                f"### Evidence #{idx} [{ev.source.upper()}] ({ev.timestamp})",
-                f"- **Tool Call:** `{ev.tool_call}`",
-                f"```\n{ev.raw_excerpt}\n```",
+                "",
+                "### Shadow Snapshot Dry-Run Verification (Ephemeral Clone Only)",
+                f"- **Sandbox Mode:** `{dr.sandbox_mode}`",
+                f"- **Result:** {'PASSED' if dr.overall_passed else 'FAILED'} — {dr.fault_class}",
+                f"- **Live DB Unchanged (SHA-256):** `{dr.live_db_unchanged}` | **Ephemeral Clone Destroyed:** `{dr.sandbox_cleaned_up}`",
+                "",
+                "| Metric | Live (Before) | Shadow (After) | Delta |",
+                "| :--- | :---: | :---: | :---: |",
+                *[f"| {m.metric} | {m.before_value} | {m.after_value} | {m.delta} |" for m in dr.metric_deltas],
+                "",
+                "| Validation Assertion | Expected | Observed | Result |",
+                "| :--- | :--- | :--- | :---: |",
+                *[
+                    f"| {chk.check_name} | {chk.expected} | {chk.observed} | {'PASS' if chk.passed else 'FAIL'} |"
+                    for chk in dr.validation_checks
+                ],
             ]
         )
 
-    if report.ruled_out_hypotheses:
-        lines.append("## Ruled-Out Hypotheses")
-        for hyp in report.ruled_out_hypotheses:
-            lines.append(f"- {hyp}")
+    lines.extend(
+        [
+            "",
+            "## 4. Cryptographic Integrity Proof",
+            "| Investigated Surface | SHA-256 Before | SHA-256 After | Unchanged |",
+            "| :--- | :--- | :--- | :---: |",
+            *[
+                f"| `{ic.surface}` | `{ic.sha256_before[:16]}...` | `{ic.sha256_after[:16]}...` | {'YES' if ic.unchanged else 'NO'} |"
+                for ic in pkg.integrity_checks
+            ],
+        ]
+    )
 
+    if pkg.reviewer_name:
+        lines.extend(
+            [
+                "",
+                "## 5. Human Approval Gate Decision",
+                f"- **Decision:** `{pkg.status}`",
+                f"- **Reviewer:** {pkg.reviewer_name} ({pkg.reviewer_role})",
+                f"- **Decided At:** {pkg.decided_at}",
+                f"- **Notes:** {pkg.reviewer_notes or 'None'}",
+            ]
+        )
     return "\n".join(lines)
 
 
-def reset_analysis_state() -> None:
-    for key in ["results", "insights", "df", "profile", "dataset_info", "file_sig"]:
-        st.session_state.pop(key, None)
-
-
-def reset_rca_state() -> None:
-    st.session_state["rca_report"] = None
+def reset_workflow_state() -> None:
+    st.session_state["approval_package"] = None
     st.session_state["rca_audit"] = []
-    st.session_state["rca_signal"] = None
-    st.session_state["rca_duration_sec"] = 0.0
+    st.session_state["run_duration_sec"] = 0.0
+    st.session_state["decision_flash"] = None
 
 
-# Initialize RCA session defaults
+# Session defaults
 for _k, _v in {
-    "rca_report": None,
+    "approval_package": None,
     "rca_audit": [],
-    "rca_signal": None,
-    "rca_duration_sec": 0.0,
+    "run_duration_sec": 0.0,
     "write_test_result": None,
+    "decision_flash": None,
 }.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
-
-# ---------------------------------------------------------------------------
-# Sidebar
-# ---------------------------------------------------------------------------
 inject_custom_css()
+init_platform(reset=False)
 
+
+# ---------------------------------------------------------------------------
+# Sidebar Controls
+# ---------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("## 🛡️ DQS-AI")
-    st.caption("Read-Only Data Platform RCA & Quality Studio")
+    st.markdown("## 🛡️ DQS-RCA")
+    st.caption("Read-Only RCA, Shadow Dry-Run & Human Gate")
     st.markdown("---")
 
     page = st.radio(
-        "Workspace",
-        ["Live Platform RCA", "About & Methodology"],
+        "Navigation",
+        ["Command Center", "Architecture & Rubric"],
         label_visibility="collapsed",
     )
 
     st.markdown("---")
-
-    if page == "Live Platform RCA":
-        init_platform(reset=False)
-
-        st.markdown("##### Live Platform Controls")
-        if st.button("🔄 Reset (5 Healthy Batches)", use_container_width=True):
+    st.markdown("##### Pipeline Controls")
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        if st.button("🔄 Reset", use_container_width=True, help="Reset to 5 healthy baseline batches"):
             init_platform(reset=True)
-            reset_rca_state()
+            reset_workflow_state()
             st.rerun()
-
-        if st.button("▶️ Run Next Healthy Batch", use_container_width=True):
+    with col_r2:
+        if st.button("▶️ +Batch", use_container_width=True, help="Ingest next healthy batch"):
             run_next_batch("healthy")
-            reset_rca_state()
+            reset_workflow_state()
             st.rerun()
 
-        st.markdown("---")
-        st.markdown("##### ⚡ Chaos Fault Injector")
-        st.caption("Trigger a live multi-system incident across DB, ETL logs & deployments.")
+    st.markdown("---")
+    st.markdown("##### ⚡ Chaos Fault Injector")
+    st.caption("Simulate a realistic live multi-system incident.")
 
-        if st.button("🧬 Schema Drift (Null Spike)", type="primary", use_container_width=True):
-            run_next_batch("schema_drift_nulls")
-            reset_rca_state()
-            st.rerun()
+    if st.button("🧬 Schema Drift (Null Spike)", type="primary", use_container_width=True):
+        run_next_batch("schema_drift_nulls")
+        reset_workflow_state()
+        st.rerun()
 
-        if st.button("🌪️ Duplicate Storm", type="primary", use_container_width=True):
-            run_next_batch("duplicate_storm")
-            reset_rca_state()
-            st.rerun()
+    if st.button("🌪️ Duplicate Storm", type="primary", use_container_width=True):
+        run_next_batch("duplicate_storm")
+        reset_workflow_state()
+        st.rerun()
 
-        if st.button("💥 ETL Crash (Stale Mart)", type="primary", use_container_width=True):
-            run_next_batch("etl_crash_stale")
-            reset_rca_state()
-            st.rerun()
+    if st.button("💥 ETL Crash (Stale Mart)", type="primary", use_container_width=True):
+        run_next_batch("etl_crash_stale")
+        reset_workflow_state()
+        st.rerun()
 
-        st.markdown("---")
-        st.markdown("##### 🔒 Read-Only Safety Proof")
-        if st.button("🛡️ Run Write-Block Self-Test", use_container_width=True):
-            st.session_state["write_test_result"] = run_write_block_self_test()
+    st.markdown("---")
+    st.markdown("##### 🔒 Read-Only Self-Test")
+    st.caption("Attempts `DELETE` against SQL Guard and SQLite `?mode=ro`.")
 
-        if st.session_state["write_test_result"]:
-            wt = st.session_state["write_test_result"]
-            if wt["layer1_sql_guard_blocked"] and wt["layer2_db_engine_blocked"]:
-                st.success("Blocked at both layers (0 mutations)")
-            else:
-                st.error("Write-block check failed")
-            with st.expander("Block Evidence", expanded=True):
-                st.code(wt["attempted_sql"], language="sql")
-                st.caption(f"**Layer 1 (SQL Guard):** {wt['layer1_message']}")
-                st.caption(f"**Layer 2 (SQLite mode=ro):** {wt['layer2_message']}")
+    if st.button("🛡️ Test Write-Block Guard", use_container_width=True):
+        st.session_state["write_test_result"] = run_write_block_self_test()
 
-    elif page == "Static CSV Audit":
-        if "dataset_info" in st.session_state and "profile" in st.session_state:
-            info = st.session_state["dataset_info"]
-            prof = st.session_state["profile"]
-            st.markdown("##### Active Dataset")
-            st.caption(f"**File:** `{info.dataset_name}`")
-            st.caption(f"**Rows:** {prof['rows']:,}  |  **Cols:** {prof['columns']}")
-
-            if "results" in st.session_state:
-                s = float(st.session_state["results"]["overall_score"])
-                _, _, pill = get_score_style(s)
-                st.markdown(
-                    f'<span class="status-pill {pill}">Score: {s:.1f}/100 ({get_category(s)})</span>',
-                    unsafe_allow_html=True,
-                )
-
-            st.markdown("")
-            if st.button("Clear Session", use_container_width=True):
-                reset_analysis_state()
-                st.rerun()
-            st.markdown("---")
-
-        st.markdown("##### Score Thresholds")
-        st.markdown(
-            """
-            <div style="font-size: 0.82rem; line-height: 1.9;">
-                <span class="status-pill pill-excellent">90–100</span> Excellent<br>
-                <span class="status-pill pill-good">75–89</span> Good<br>
-                <span class="status-pill pill-fair">60–74</span> Needs Attention<br>
-                <span class="status-pill pill-critical">&lt; 60</span> Critical Risk
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    else:
-        st.markdown("##### Read-Only Guarantee")
-        st.caption(
-            "1. SQL AST/Keyword Guard (SELECT only)\n"
-            "2. SQLite URI `?mode=ro` + `PRAGMA query_only=ON`\n"
-            "3. Immutable Audit Trail (`readonly_audit.jsonl`)"
-        )
+    wt = st.session_state.get("write_test_result")
+    if wt:
+        if wt["layer1_sql_guard_blocked"] and wt["layer2_db_engine_blocked"] and wt["db_unchanged"]:
+            st.success("Blocked at both layers • DB hash unchanged")
+        else:
+            st.error("Guard self-test reported an issue")
+        with st.expander("View Proof Details", expanded=True):
+            st.code(wt["attempted_sql"], language="sql")
+            st.caption(f"**Layer 1 (SQL Guard):** {wt['layer1_message']}")
+            st.caption(f"**Layer 2 (SQLite `mode=ro`):** {wt['layer2_message']}")
+            st.caption(f"**SHA-256:** `{wt['db_sha256_before'][:14]}...` == `{wt['db_sha256_after'][:14]}...`")
 
 
 # ---------------------------------------------------------------------------
-# PAGE 1: Live Platform RCA (Default — Level 01 Challenge)
+# PAGE 1: Incident Command Center (Full Level 02 + Shadow Dry-Run Workflow)
 # ---------------------------------------------------------------------------
-if page == "Live Platform RCA":
+if page == "Command Center":
     signals, metrics_df, summary = observe_platform()
     pdf = pd.DataFrame(metrics_df.to_dicts()) if metrics_df.height > 0 else pd.DataFrame()
+    pkg: ApprovalPackage | None = st.session_state.get("approval_package")
 
     is_healthy = summary["status"] == "HEALTHY"
-    status_pill = (
-        '<span class="status-pill pill-good">● PLATFORM HEALTHY</span>'
+    health_pill = (
+        '<span class="pill pill-blue">● PLATFORM HEALTHY</span>'
         if is_healthy
-        else f'<span class="status-pill pill-critical">▲ {len(signals)} ANOMALY SIGNAL(S) ACTIVE</span>'
+        else f'<span class="pill pill-red">▲ {len(signals)} ANOMALY SIGNAL(S)</span>'
+    )
+    gate_pill = (
+        '<span class="pill pill-amber">🛑 HUMAN GATE ARMED</span>'
+        if pkg is None or pkg.status == "AWAITING_HUMAN_APPROVAL"
+        else f'<span class="pill pill-green">✓ {html.escape(pkg.status.replace("_", " "))}</span>'
     )
 
     st.markdown(
         f"""
-        <div class="hero-banner">
+        <div class="hero-shell">
             <div class="hero-row">
                 <div>
-                    <div class="hero-title">🛡️ Autonomous Read-Only Data Platform RCA</div>
-                    <p class="hero-subtitle">
-                        Observe & Detect (Polars) → Investigate Upstream (Lineage • SQL • Logs • Deployments) → Calibrated Root Cause Diagnosis
-                    </p>
+                    <div class="hero-title">🛡️ DQS-RCA Incident Command Center</div>
+                    <div class="hero-sub">
+                        Live Detection → Read-Only Diagnosis → Remediation & Shadow Dry-Run → Human Approval Gate
+                    </div>
                 </div>
-                <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
-                    <span class="status-pill pill-excellent">🔒 STRICT READ-ONLY</span>
-                    {status_pill}
+                <div style="display:flex; gap:0.45rem; flex-wrap:wrap; align-items:center;">
+                    <span class="pill pill-green">🔒 STRICT READ-ONLY</span>
+                    {health_pill}
+                    {gate_pill}
                 </div>
             </div>
         </div>
@@ -552,51 +595,59 @@ if page == "Live Platform RCA":
         unsafe_allow_html=True,
     )
 
-    # Top Live Telemetry KPI Strip
+    render_stepper(has_signal=bool(signals), pkg=pkg)
+
+    # Top Telemetry KPI Strip
+    lag = int(summary["mart_lag_sec"])
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        render_kpi_card(
-            "Latest Batch",
-            f"Batch #{summary['latest_batch']}",
-            f"Mart rows: {summary['latest_mart_txns']:,}",
-        )
+        render_kpi("Latest Batch", f"Batch #{summary['latest_batch']}", f"Mart rows: {summary['latest_mart_txns']:,}")
     with k2:
-        render_kpi_card(
+        null_pct = float(summary["latest_null_pct"])
+        render_kpi(
             "Null Amount Rate",
-            f"{summary['latest_null_pct']:.1f}%",
-            "Downstream mart_merchant_summary",
+            f"{null_pct:.1f}%",
+            "Threshold ≤ 5.0%" if null_pct <= 5.0 else "BREACHED (>5.0%)",
+            breach=(null_pct >= 5.0),
         )
     with k3:
-        render_kpi_card(
+        dup_pct = float(summary["latest_dup_pct"])
+        render_kpi(
             "Duplicate Txn Rate",
-            f"{summary['latest_dup_pct']:.1f}%",
-            "Upstream raw_payments ingestion",
+            f"{dup_pct:.1f}%",
+            "Threshold ≤ 5.0%" if dup_pct <= 5.0 else "BREACHED (>5.0%)",
+            breach=(dup_pct >= 5.0),
         )
     with k4:
-        lag = int(summary["mart_lag_sec"])
-        lag_sub = "Within 300s SLA" if lag <= 300 else "SLA BREACHED (>300s)"
-        render_kpi_card("Mart Freshness Lag", f"{lag}s", lag_sub)
+        render_kpi(
+            "Mart Freshness Lag",
+            f"{lag}s",
+            "SLA ≤ 300s" if lag <= 300 else "SLA BREACHED (>300s)",
+            breach=(lag > 300),
+        )
 
     st.markdown("")
 
-    # Live Telemetry Charts
+    # Live Telemetry Charts (Altair dark transparent)
     if not pdf.empty:
-        c1, c2 = st.columns(2)
+        c1, c2 = st.columns(2, gap="medium")
         with c1:
             vol_chart = (
                 alt.Chart(pdf)
                 .mark_area(
-                    line={"color": "#3B82F6"},
-                    color="rgba(59, 130, 246, 0.18)",
-                    point=True,
+                    line={"color": "#38bdf8", "strokeWidth": 2.4},
+                    color="rgba(56, 189, 248, 0.16)",
+                    point={"color": "#38bdf8", "size": 65},
                 )
                 .encode(
                     x=alt.X("batch_id:O", title="Batch ID"),
                     y=alt.Y("mart_txn_count:Q", title="Downstream Mart Rows"),
                     tooltip=["batch_id", "raw_row_count", "mart_txn_count", "mart_total_amount"],
                 )
-                .properties(title="Downstream Mart Volume by Batch", height=230)
+                .properties(title="Downstream Mart Volume by Batch", height=225, background="transparent")
                 .configure_view(strokeWidth=0)
+                .configure_axis(labelColor="#94a3b8", titleColor="#cbd5e1", gridColor="#1e293b", domainColor="#334155")
+                .configure_title(color="#f1f5f9", fontSize=13, anchor="start")
             )
             st.altair_chart(vol_chart, use_container_width=True)
 
@@ -607,9 +658,9 @@ if page == "Live Platform RCA":
                 var_name="Metric",
                 value_name="Percent",
             )
-            rate_chart = (
+            line_layer = (
                 alt.Chart(rate_df)
-                .mark_line(point=True, strokeWidth=2.5)
+                .mark_line(point={"size": 65}, strokeWidth=2.5)
                 .encode(
                     x=alt.X("batch_id:O", title="Batch ID"),
                     y=alt.Y("Percent:Q", title="Anomaly Rate (%)"),
@@ -617,29 +668,40 @@ if page == "Live Platform RCA":
                         "Metric:N",
                         scale=alt.Scale(
                             domain=["null_amount_pct", "duplicate_pct"],
-                            range=["#EF4444", "#F59E0B"],
+                            range=["#f87171", "#fbbf24"],
                         ),
+                        legend=alt.Legend(title=None, orient="top", labelColor="#cbd5e1"),
                     ),
                     tooltip=["batch_id", "Metric", "Percent"],
                 )
-                .properties(title="Quality Drift Signals (Null % & Duplicate %)", height=230)
-                .configure_view(strokeWidth=0)
             )
-            st.altair_chart(rate_chart, use_container_width=True)
+            threshold_rule = (
+                alt.Chart(pd.DataFrame({"y": [5.0]}))
+                .mark_rule(color="#64748b", strokeDash=[5, 4], strokeWidth=1.4)
+                .encode(y="y:Q")
+            )
+            drift_chart = (
+                (line_layer + threshold_rule)
+                .properties(title="Quality Drift Signals vs. 5% Alert Threshold", height=225, background="transparent")
+                .configure_view(strokeWidth=0)
+                .configure_axis(labelColor="#94a3b8", titleColor="#cbd5e1", gridColor="#1e293b", domainColor="#334155")
+                .configure_title(color="#f1f5f9", fontSize=13, anchor="start")
+            )
+            st.altair_chart(drift_chart, use_container_width=True)
 
     st.markdown("---")
-    st.subheader("1. Observe & Detect — Active Abnormal Signals")
+    st.markdown('<div class="section-title">01 · Observe & Detect — Active Abnormal Signal</div>', unsafe_allow_html=True)
 
     if not signals:
         st.info(
-            "All live metrics on `mart_merchant_summary` are within rolling baselines. "
-            "Trigger an incident using the **⚡ Chaos Fault Injector** in the sidebar to watch the read-only RCA agent investigate."
+            "All monitored signals on `mart_merchant_summary` are within rolling baselines. "
+            "Trigger a live fault using the **⚡ Chaos Fault Injector** in the sidebar to start the full Detect → Diagnose → Remediate & Shadow Dry-Run → Approval Gate workflow."
         )
     else:
         selected_idx = 0
         if len(signals) > 1:
             selected_idx = st.selectbox(
-                "Select Abnormal Signal to Investigate",
+                "Select Abnormal Signal",
                 options=list(range(len(signals))),
                 format_func=lambda i: f"{signals[i].signal_id} — {signals[i].metric_name} on {signals[i].table_name}",
             )
@@ -647,13 +709,13 @@ if page == "Live Platform RCA":
 
         st.markdown(
             f"""
-            <div class="signal-banner">
+            <div class="signal-box">
                 <div class="hero-row">
-                    <strong>🚨 {html.escape(active_signal.signal_id)} · {html.escape(active_signal.severity.upper())}</strong>
-                    <span style="font-size:0.82rem; opacity:0.8;">Detected at {html.escape(active_signal.detected_at)}</span>
+                    <strong style="color:#fca5a5; font-size:1.02rem;">🚨 {html.escape(active_signal.signal_id)} · {html.escape(active_signal.severity.upper())}</strong>
+                    <span style="font-size:0.8rem; color:#cbd5e1;">Detected {html.escape(active_signal.detected_at)}</span>
                 </div>
-                <div style="margin-top:0.5rem; font-size:0.95rem;">{html.escape(active_signal.summary)}</div>
-                <div style="margin-top:0.55rem; font-size:0.84rem; opacity:0.85;">
+                <div style="margin-top:0.45rem; font-size:0.94rem; color:#f8fafc;">{html.escape(active_signal.summary)}</div>
+                <div style="margin-top:0.55rem; font-size:0.82rem; color:#cbd5e1;">
                     <strong>Table:</strong> <code>{html.escape(active_signal.table_name)}</code> &nbsp;|&nbsp;
                     <strong>Metric:</strong> <code>{html.escape(active_signal.metric_name)}</code> &nbsp;|&nbsp;
                     <strong>Expected:</strong> <code>{html.escape(active_signal.expected_range)}</code> &nbsp;|&nbsp;
@@ -664,141 +726,480 @@ if page == "Live Platform RCA":
             unsafe_allow_html=True,
         )
 
-        if st.button("🔎 Run Read-Only Root Cause Investigation", type="primary", use_container_width=True):
-            with st.spinner("Investigating lineage, read-only SQLite tables (mode=ro), ETL logs, and deployments..."):
+        if st.button(
+            "🔎 Run Read-Only RCA, Shadow Dry-Run & Build Approval Package",
+            type="primary",
+            use_container_width=True,
+        ):
+            with st.status("Executing 3-agent read-only workflow + ephemeral shadow dry-run...", expanded=True) as status_box:
+                st.write("1. Capturing pre-run SHA-256 hashes across SQLite, lineage, logs & deployments...")
+                st.write("2. Running **Investigator** (4 read-only tools) → **Diagnostician** → **Remediation Architect** (0 tools)...")
+                st.write("3. Cloning live DB (`?mode=ro`) into an ephemeral Shadow Sandbox to verify the proposed fix...")
                 t0 = time.perf_counter()
-                report, audit_entries = run_rca_investigation(active_signal)
-                st.session_state["rca_duration_sec"] = round(time.perf_counter() - t0, 2)
-                st.session_state["rca_report"] = report
+                package, audit_entries = run_rca_and_approval_package(active_signal)
+                elapsed = round(time.perf_counter() - t0, 2)
+                st.write("4. Destroying shadow clone, verifying post-run SHA-256 hashes & halting at Human Approval Gate...")
+                st.session_state["approval_package"] = package
                 st.session_state["rca_audit"] = audit_entries
-                st.session_state["rca_signal"] = active_signal
+                st.session_state["run_duration_sec"] = elapsed
+                st.session_state["decision_flash"] = None
+                status_box.update(
+                    label=f"Approval Package {package.package_id} ready in {elapsed}s — HALTED at Human Gate (0 live changes applied)",
+                    state="complete",
+                    expanded=False,
+                )
+            st.rerun()
 
-    # Stage 2 & 3: Evidence-Backed Root Cause Diagnosis
-    report = st.session_state.get("rca_report")
-    diagnosed_signal = st.session_state.get("rca_signal")
+    # -----------------------------------------------------------------------
+    # Stage 2, 3 & 4 Renderers
+    # -----------------------------------------------------------------------
+    pkg = st.session_state.get("approval_package")
+    if pkg is not None:
+        d = pkg.diagnosis
+        r = pkg.remediation
 
-    if report is not None:
+        # --- STAGE 2: Root Cause Diagnosis ---
         st.markdown("---")
-        st.subheader("2. Root Cause Diagnosis & Supporting Evidence")
+        st.markdown('<div class="section-title">02 · Root Cause Diagnosis & Supporting Evidence</div>', unsafe_allow_html=True)
 
-        conf_color, conf_pill = get_confidence_style(report.confidence_level)
-        left_d, right_d = st.columns([1.15, 1.85], gap="large")
+        conf_color = {"High": "#34d399", "Medium": "#fbbf24", "Low": "#f87171"}.get(d.confidence_level, "#38bdf8")
+        conf_pill = {"High": "pill-green", "Medium": "pill-amber", "Low": "pill-red"}.get(d.confidence_level, "pill-blue")
 
-        with left_d:
+        dl, dr = st.columns([1.05, 1.95], gap="large")
+        with dl:
+            source_chips = " ".join(
+                f'<span class="pill pill-blue">{html.escape(src.upper())}</span>'
+                for src in d.verified_sources
+            ) or '<span class="pill pill-amber">NONE VERIFIED</span>'
+
             st.markdown(
                 f"""
-                <div class="score-card">
+                <div class="surface-card">
                     <div class="kpi-label">Calibrated Confidence</div>
-                    <div class="score-number" style="color: {conf_color};">
-                        {int(report.confidence_score * 100)}<span style="font-size:1.3rem; opacity:0.6;">%</span>
+                    <div style="font-size:2.9rem; font-weight:800; color:{conf_color}; line-height:1.05; margin:0.2rem 0 0.5rem 0;">
+                        {int(d.confidence_score * 100)}<span style="font-size:1.3rem; opacity:0.65;">%</span>
                     </div>
-                    <span class="status-pill {conf_pill}">{html.escape(report.confidence_level)} Confidence</span>
-                    &nbsp;
-                    <span class="status-pill pill-excellent">🔒 Read-Only Verified</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.progress(min(max(report.confidence_score, 0.0), 1.0))
-            st.caption(report.confidence_rationale)
-
-            st.markdown(
-                f"""
-                <div class="kpi-card" style="margin-top:0.75rem;">
-                    <div class="kpi-label">Investigation Telemetry</div>
-                    <div style="font-size:0.9rem; line-height:1.8;">
-                        <strong>Read-Only Tool Calls:</strong> {report.tool_calls_executed}<br>
-                        <strong>Evidence Items Cited:</strong> {len(report.supporting_evidence)}<br>
-                        <strong>Investigation Time:</strong> {st.session_state['rca_duration_sec']}s
+                    <span class="pill {conf_pill}">{html.escape(d.confidence_level)} Confidence</span>
+                    <div style="margin-top:0.85rem;">
+                        <div class="kpi-label">Audit-Verified Sources</div>
+                        <div style="display:flex; flex-wrap:wrap; gap:0.35rem; margin-top:0.25rem;">{source_chips}</div>
+                    </div>
+                    <div style="margin-top:0.9rem; font-size:0.83rem; color:#94a3b8; line-height:1.5;">
+                        <strong>Tool Calls:</strong> {pkg.read_only_audit_count} read-only &nbsp;•&nbsp;
+                        <strong>Duration:</strong> {st.session_state['run_duration_sec']}s
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
+            st.progress(min(max(d.confidence_score, 0.0), 1.0))
+            st.caption(d.confidence_rationale)
 
-        with right_d:
+        with dr:
             st.markdown(
                 f"""
-                <div class="diag-card">
+                <div class="surface-card accent-left-cyan">
                     <div class="kpi-label">What Went Wrong</div>
-                    <div class="diag-text">{html.escape(report.what_went_wrong)}</div>
+                    <div class="card-body">{html.escape(d.what_went_wrong)}</div>
                 </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.markdown(
-                f"""
-                <div class="diag-card">
-                    <div class="kpi-label">Where (Originating Service / Table)</div>
-                    <div class="diag-text">{html.escape(report.where)}</div>
+                <div class="surface-card accent-left-amber">
+                    <div class="kpi-label">Where (Originating Component)</div>
+                    <div class="card-body">{html.escape(d.where)}</div>
                 </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.markdown(
-                f"""
-                <div class="diag-card">
+                <div class="surface-card accent-left-green">
                     <div class="kpi-label">Why (End-to-End Causal Chain)</div>
-                    <div class="diag-text">{html.escape(report.why)}</div>
+                    <div class="card-body">{html.escape(d.why)}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-        st.markdown("#### 🧾 Supporting Read-Only Evidence")
-        for idx, ev in enumerate(report.supporting_evidence, start=1):
-            with st.expander(f"Evidence #{idx} — [{ev.source.upper()}] {ev.tool_call[:90]}", expanded=(idx <= 2)):
-                st.caption(f"Source: `{ev.source}` | Timestamp: `{ev.timestamp}`")
-                st.markdown("**Exact Read-Only Tool Call:**")
-                st.code(ev.tool_call, language="sql" if ev.source == "database" else "text")
-                st.markdown("**Verbatim Excerpt:**")
-                st.code(ev.raw_excerpt, language="json")
+        ev_col, ro_col = st.columns([1.6, 1.0], gap="large")
+        with ev_col:
+            st.markdown("**Supporting Read-Only Evidence**")
+            for idx, ev in enumerate(d.supporting_evidence, 1):
+                with st.expander(f"#{idx} [{ev.source.upper()}] {ev.tool_call[:78]}", expanded=(idx == 1)):
+                    st.caption(f"Source: `{ev.source}`  |  Timestamp: `{ev.timestamp}`")
+                    st.code(ev.tool_call, language="sql" if ev.source == "database" else "text")
+                    st.code(ev.raw_excerpt, language="json")
+        with ro_col:
+            st.markdown("**Ruled-Out Hypotheses**")
+            if d.ruled_out_hypotheses:
+                for hyp in d.ruled_out_hypotheses:
+                    st.markdown(
+                        f'<div class="risk-card" style="font-size:0.87rem; color:#cbd5e1;">🚫 {html.escape(hyp)}</div>',
+                        unsafe_allow_html=True,
+                    )
+            else:
+                st.caption("No alternative hypotheses recorded.")
 
-        if report.ruled_out_hypotheses:
-            st.markdown("#### 🚫 Ruled-Out Hypotheses")
-            for hyp in report.ruled_out_hypotheses:
-                st.markdown(f"- {hyp}")
+        # --- STAGE 3: Remediation Recommendation + Shadow Sandbox Dry-Run ---
+        st.markdown("---")
+        fallback_note = (
+            '<span class="pill pill-amber">STRUCTURED TEMPLATE FALLBACK</span>'
+            if r.fallback_template_used
+            else ""
+        )
+        dryrun_badge = ""
+        if pkg.dry_run is not None:
+            dryrun_badge = (
+                '<span class="pill pill-green">🧪 SHADOW DRY-RUN PASSED</span>'
+                if pkg.dry_run.overall_passed
+                else '<span class="pill pill-red">🧪 SHADOW DRY-RUN FAILED</span>'
+            )
 
-        exp1, exp2, _ = st.columns([1.2, 1.2, 2.6])
-        with exp1:
+        st.markdown(
+            f"""
+            <div class="hero-row" style="margin-bottom:0.6rem;">
+                <div class="section-title" style="margin:0;">03 · Remediation Recommendation & Shadow Dry-Run</div>
+                <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+                    <span class="pill pill-purple">PROPOSAL ONLY — NOT APPLIED</span>
+                    {dryrun_badge}
+                    {fallback_note}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown(
+            f"""
+            <div class="surface-card accent-left-purple">
+                <div class="kpi-label">Target Component: {html.escape(r.target_component)}</div>
+                <div class="card-body">{html.escape(r.summary)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        tab_fix, tab_dryrun, tab_risk, tab_val, tab_rb = st.tabs(
+            [
+                "🛠️ Proposed Fix & Patch Preview",
+                "🧪 Shadow Sandbox Dry-Run",
+                "⚠️ Risks & Impact",
+                "✅ Validation Approach",
+                "↩️ Rollback Considerations",
+            ]
+        )
+
+        with tab_fix:
+            st.markdown("**Ordered Human-Executable Steps**")
+            for i, step in enumerate(r.proposed_steps, 1):
+                st.markdown(f"**{i}.** {step}")
+            st.markdown("**Proposed Patch / Diff Preview *(Not Executed)***")
+            st.code(r.proposed_patch_preview, language="diff")
+
+        with tab_dryrun:
+            dr_rep = pkg.dry_run
+            if dr_rep is None:
+                st.warning("Shadow dry-run report was not generated for this package.")
+            else:
+                dr_pill = (
+                    '<span class="pill pill-green">✓ ALL SHADOW CHECKS PASSED</span>'
+                    if dr_rep.overall_passed
+                    else '<span class="pill pill-red">✕ SHADOW CHECK FAILED</span>'
+                )
+                cleanup_pill = (
+                    '<span class="pill pill-blue">🧹 EPHEMERAL CLONE DESTROYED</span>'
+                    if dr_rep.sandbox_cleaned_up
+                    else '<span class="pill pill-amber">! TEMP DIR PENDING</span>'
+                )
+                accent_cls = "accent-left-green" if dr_rep.overall_passed else "accent-left-red"
+                st.markdown(
+                    f"""
+                    <div class="surface-card {accent_cls}">
+                        <div class="hero-row">
+                            <div>
+                                <div class="kpi-label">Shadow Sandbox Mode: {html.escape(dr_rep.sandbox_mode)}</div>
+                                <strong style="color:#f8fafc; font-size:0.98rem;">{html.escape(dr_rep.fault_class)}</strong>
+                            </div>
+                            <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+                                {dr_pill}
+                                {cleanup_pill}
+                            </div>
+                        </div>
+                        <div style="font-size:0.86rem; color:#cbd5e1; margin-top:0.45rem;">
+                            {html.escape(dr_rep.summary)}
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                dc1, dc2 = st.columns([1.05, 1.15], gap="large")
+                with dc1:
+                    st.markdown("**Empirical Before vs. After (Ephemeral Clone)**")
+                    delta_df = pd.DataFrame(
+                        [
+                            {
+                                "Metric": m.metric,
+                                "Live (Before)": m.before_value,
+                                "Shadow (After)": m.after_value,
+                                "Delta": m.delta,
+                            }
+                            for m in dr_rep.metric_deltas
+                        ]
+                    )
+                    st.dataframe(delta_df, use_container_width=True, hide_index=True)
+
+                with dc2:
+                    st.markdown("**Automated Validation Assertions**")
+                    for chk in dr_rep.validation_checks:
+                        badge = (
+                            '<span class="pill pill-green">PASS</span>'
+                            if chk.passed
+                            else '<span class="pill pill-red">FAIL</span>'
+                        )
+                        st.markdown(
+                            f"""
+                            <div class="risk-card" style="padding:0.65rem 0.85rem; margin-bottom:0.45rem;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+                                    <strong style="font-size:0.86rem; color:#f8fafc;">{html.escape(chk.check_name)}</strong>
+                                    {badge}
+                                </div>
+                                <div style="font-size:0.79rem; color:#94a3b8; margin-top:0.22rem;">
+                                    Expected: <code>{html.escape(chk.expected)}</code> &nbsp;|&nbsp;
+                                    Observed: <code>{html.escape(chk.observed)}</code>
+                                </div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                with st.expander("🧾 View Exact SQL Replayed Inside Ephemeral Sandbox (Never Run on Live DB)"):
+                    st.code("\n\n".join(dr_rep.sql_executed_in_sandbox), language="sql")
+
+        with tab_risk:
+            rc1, rc2 = st.columns([1.2, 1.0], gap="large")
+            with rc1:
+                st.markdown("**Risk Register & Mitigations**")
+                for rk in r.risks:
+                    st.markdown(
+                        f"""
+                        <div class="risk-card">
+                            <div style="margin-bottom:0.35rem;">{severity_pill_html(rk.severity)} &nbsp;<strong style="color:#f8fafc;">{html.escape(rk.risk)}</strong></div>
+                            <div style="font-size:0.86rem; color:#cbd5e1;"><strong>Mitigation:</strong> {html.escape(rk.mitigation)}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+            with rc2:
+                st.markdown("**Impact Assessment**")
+                systems = ", ".join(r.impact.affected_systems) or "N/A"
+                st.markdown(
+                    f"""
+                    <div class="surface-card">
+                        <div class="kpi-label">Affected Systems</div>
+                        <div class="card-body" style="margin-bottom:0.7rem;"><code>{html.escape(systems)}</code></div>
+                        <div class="kpi-label">Estimated Downtime</div>
+                        <div class="card-body" style="margin-bottom:0.7rem;">{html.escape(r.impact.estimated_downtime)}</div>
+                        <div class="kpi-label">Data Backfill Scope</div>
+                        <div class="card-body" style="margin-bottom:0.7rem;">{html.escape(r.impact.data_backfill_scope)}</div>
+                        <div class="kpi-label">Business Impact</div>
+                        <div class="card-body">{html.escape(r.impact.business_impact)}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        with tab_val:
+            vc1, vc2 = st.columns(2, gap="large")
+            with vc1:
+                st.markdown("**Pre-Change Read-Only Checks**")
+                for chk in r.validation_approach.pre_change_checks:
+                    st.markdown(f"- `{chk}`" if chk.upper().startswith("SELECT") else f"- {chk}")
+            with vc2:
+                st.markdown("**Post-Change Verification Checks**")
+                for chk in r.validation_approach.post_change_checks:
+                    st.markdown(f"- `{chk}`" if chk.upper().startswith("SELECT") else f"- {chk}")
+            st.markdown(
+                f"""
+                <div class="surface-card accent-left-green" style="margin-top:0.6rem;">
+                    <div class="kpi-label">Success Criteria (Exit Condition)</div>
+                    <div class="card-body">{html.escape(r.validation_approach.success_criteria)}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        with tab_rb:
+            rb1, rb2 = st.columns(2, gap="large")
+            with rb1:
+                st.markdown("**Rollback Triggers**")
+                for trg in r.rollback_considerations.rollback_triggers:
+                    st.markdown(f"- 🚨 {trg}")
+                st.markdown(
+                    f"""
+                    <div class="surface-card accent-left-amber" style="margin-top:0.6rem;">
+                        <div class="kpi-label">Estimated Rollback Time</div>
+                        <div class="card-body">{html.escape(r.rollback_considerations.estimated_rollback_time)}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with rb2:
+                st.markdown("**Ordered Rollback Steps**")
+                for i, step in enumerate(r.rollback_considerations.rollback_steps, 1):
+                    st.markdown(f"**{i}.** {step}")
+                st.markdown(
+                    f"""
+                    <div class="surface-card" style="margin-top:0.6rem;">
+                        <div class="kpi-label">Data Recovery Notes</div>
+                        <div class="card-body">{html.escape(r.rollback_considerations.data_recovery_notes)}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        # --- STAGE 4: Human Approval Gate (Hard Stop) ---
+        st.markdown("---")
+        st.markdown('<div class="section-title">04 · Human Approval Gate & Change Package</div>', unsafe_allow_html=True)
+
+        if st.session_state.get("decision_flash"):
+            st.success(st.session_state["decision_flash"])
+
+        gate_cls = "gate-box gate-box-approved" if pkg.status == "APPROVED_FOR_MANUAL_EXECUTION" else "gate-box"
+        integrity_badge = (
+            '<span class="pill pill-green">✓ SHA-256 VERIFIED: ALL 4 SYSTEMS UNMODIFIED</span>'
+            if pkg.integrity_verified
+            else '<span class="pill pill-red">! INTEGRITY MISMATCH DETECTED</span>'
+        )
+        st.markdown(
+            f"""
+            <div class="{gate_cls}">
+                <div class="hero-row">
+                    <div>
+                        <strong style="font-size:1.05rem; color:#f8fafc;">🛑 AGENT STOPPED AT HUMAN APPROVAL GATE · Package <code>{html.escape(pkg.package_id)}</code></strong>
+                        <div style="font-size:0.86rem; color:#cbd5e1; margin-top:0.25rem;">
+                            <code>changes_applied = {pkg.changes_applied}</code> &nbsp;|&nbsp;
+                            <code>stopped_at_human_gate = {pkg.stopped_at_human_gate}</code> &nbsp;|&nbsp;
+                            Status: <strong>{html.escape(pkg.status)}</strong>
+                        </div>
+                    </div>
+                    {integrity_badge}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        with st.expander("🔐 Cryptographic Integrity Proof (Before vs. After SHA-256 Across Every Investigated System)", expanded=True):
+            ic_df = pd.DataFrame(
+                [
+                    {
+                        "Investigated Surface": ic.surface,
+                        "SHA-256 Before Run": ic.sha256_before[:20] + "...",
+                        "SHA-256 After Run": ic.sha256_after[:20] + "...",
+                        "Status": "MATCH (UNMODIFIED)" if ic.unchanged else "CHANGED",
+                    }
+                    for ic in pkg.integrity_checks
+                ]
+            )
+            st.dataframe(ic_df, use_container_width=True, hide_index=True)
+
+        st.markdown("**Record Human Reviewer Decision** *(Logs governance state only — applies no automated changes)*")
+        with st.form("human_approval_form", clear_on_submit=False):
+            fc1, fc2, fc3 = st.columns([1.1, 1.0, 1.2])
+            with fc1:
+                reviewer_name = st.text_input("Reviewer Name", value=pkg.reviewer_name or "", placeholder="e.g., Kiruthika C G")
+            with fc2:
+                reviewer_role = st.selectbox("Reviewer Role", ["Data Platform Lead", "On-Call SRE", "CAB Approver", "Engineering Manager"])
+            with fc3:
+                decision_label = st.selectbox(
+                    "Decision",
+                    [
+                        "APPROVED_FOR_MANUAL_EXECUTION",
+                        "CHANGES_REQUESTED",
+                        "REJECTED",
+                    ],
+                )
+            reviewer_notes = st.text_area(
+                "Review Notes / Conditions",
+                value=pkg.reviewer_notes or "",
+                placeholder="e.g., Approved for manual rollout during maintenance window after reviewing shadow dry-run proof.",
+                height=72,
+            )
+            submitted = st.form_submit_button("✍️ Log Human Gate Decision (No Automated Changes)", type="primary")
+            if submitted:
+                entry = record_approval_decision(
+                    package_id=pkg.package_id,
+                    signal_id=pkg.signal.signal_id,
+                    decision=decision_label,
+                    reviewer_name=reviewer_name,
+                    reviewer_role=reviewer_role,
+                    reviewer_notes=reviewer_notes,
+                    db_sha256=pkg.db_sha256_after,
+                )
+                pkg.status = decision_label  # type: ignore[assignment]
+                pkg.reviewer_name = entry["reviewer_name"]
+                pkg.reviewer_role = entry["reviewer_role"]
+                pkg.reviewer_notes = entry["reviewer_notes"]
+                pkg.decided_at = entry["decided_at"]
+                st.session_state["approval_package"] = pkg
+                st.session_state["decision_flash"] = (
+                    f"Decision '{decision_label}' logged by {entry['reviewer_name']} in approval_decisions.jsonl. "
+                    "No changes were applied to platform.db, lineage, logs, or deployments."
+                )
+                st.rerun()
+
+        e1, e2, e3 = st.columns(3)
+        with e1:
             st.download_button(
-                "⬇ Export Diagnosis (.json)",
-                data=report.model_dump_json(indent=2),
-                file_name=f"rca_diagnosis_{report.signal_id}.json",
+                "⬇ Export Approval Package (.json)",
+                data=pkg.model_dump_json(indent=2),
+                file_name=f"approval_package_{pkg.package_id}.json",
                 mime="application/json",
                 use_container_width=True,
             )
-        with exp2:
-            if diagnosed_signal is not None:
-                st.download_button(
-                    "⬇ Export Report (.md)",
-                    data=build_rca_markdown_report(diagnosed_signal, report),
-                    file_name=f"rca_report_{report.signal_id}.md",
-                    mime="text/markdown",
-                    use_container_width=True,
-                )
+        with e2:
+            st.download_button(
+                "⬇ Export CAB Brief (.md)",
+                data=build_approval_markdown(pkg),
+                file_name=f"approval_brief_{pkg.package_id}.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+        with e3:
+            audit_export = st.session_state.get("rca_audit") or get_audit_log()
+            st.download_button(
+                "⬇ Export Read-Only Audit Trail (.json)",
+                data=json.dumps(audit_export, indent=2),
+                file_name=f"readonly_audit_{pkg.package_id}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
 
-    # Transparency & Audit Tabs
+    # -----------------------------------------------------------------------
+    # Bottom Observability & Governance Tabs
+    # -----------------------------------------------------------------------
     st.markdown("---")
-    tab_audit, tab_runs, tab_lineage = st.tabs(
-        ["🔒 Read-Only Audit Trail", "📊 Pipeline Runs & Metrics", "🗺️ Lineage & Deployments"]
+    tab_audit, tab_ledger, tab_runs, tab_lineage = st.tabs(
+        [
+            "🔒 Read-Only Audit Trail",
+            "📋 Approval Gate Ledger",
+            "📊 Pipeline Runs & Metrics",
+            "🗺️ Lineage & Deployments",
+        ]
     )
 
     with tab_audit:
         audit_rows = st.session_state.get("rca_audit") or get_audit_log()
         if audit_rows:
-            st.dataframe(pd.DataFrame(audit_rows), use_container_width=True, hide_index=True)
-            st.download_button(
-                "⬇ Download Read-Only Audit Log (.json)",
-                data=json.dumps(audit_rows, indent=2),
-                file_name="readonly_audit_log.json",
-                mime="application/json",
-            )
+            a_df = pd.DataFrame(audit_rows)
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total Logged Calls", len(a_df))
+            m2.metric("ALLOWED (READ_ONLY)", int((a_df["status"] == "ALLOWED").sum()))
+            m3.metric("BLOCKED Write Attempts", int((a_df["status"] == "BLOCKED").sum()))
+            st.dataframe(a_df, use_container_width=True, hide_index=True)
         else:
-            st.caption(
-                "No read-only tool calls recorded yet. Inject a fault and run an RCA investigation "
-                "or click **🛡️ Run Write-Block Self-Test** in the sidebar."
-            )
+            st.caption("No tool calls recorded yet. Inject a fault and run RCA, or trigger **Test Write-Block Guard**.")
+
+    with tab_ledger:
+        decisions = get_approval_decisions()
+        if decisions:
+            st.dataframe(pd.DataFrame(decisions), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No human approval decisions logged yet.")
 
     with tab_runs:
         st.markdown(f"**Latest Job Executions (Batch #{summary['latest_batch']})**")
@@ -809,8 +1210,8 @@ if page == "Live Platform RCA":
             st.dataframe(pdf, use_container_width=True, hide_index=True)
 
     with tab_lineage:
-        col_l, col_d = st.columns(2)
-        with col_l:
+        lc, dc = st.columns(2, gap="medium")
+        with lc:
             st.markdown("**Pipeline Lineage DAG**")
             st.code(
                 "payment_gateway_api\n"
@@ -823,7 +1224,7 @@ if page == "Live Platform RCA":
             if LINEAGE_PATH.exists():
                 with st.expander("Raw lineage.json (Read-Only)"):
                     st.json(json.loads(LINEAGE_PATH.read_text(encoding="utf-8")))
-        with col_d:
+        with dc:
             st.markdown("**Recent Deployments & Config Diffs**")
             if DEPLOYMENTS_PATH.exists():
                 deps = json.loads(DEPLOYMENTS_PATH.read_text(encoding="utf-8"))
@@ -831,422 +1232,63 @@ if page == "Live Platform RCA":
 
 
 # ---------------------------------------------------------------------------
-# PAGE 2: Static CSV Audit (Original DQS-AI Studio Preserved)
-# ---------------------------------------------------------------------------
-elif page == "Static CSV Audit":
-    st.markdown(
-        """
-        <div class="hero-banner">
-            <div class="hero-title">🛡️ DQS-AI Payment Data Quality Studio</div>
-            <p class="hero-subtitle">
-                Upload a payment CSV to audit data health across seven dimensions and generate AI-driven remediation plans.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    with st.container(border=True):
-        up_col, action_col = st.columns([3, 1], vertical_alignment="bottom")
-        with up_col:
-            uploaded_file = st.file_uploader(
-                "Upload Payment Dataset (CSV)",
-                type=["csv"],
-                help="Drag and drop a payment CSV file to begin profiling and quality scoring.",
-            )
-        with action_col:
-            run_clicked = st.button(
-                "▶ Run Quality Analysis",
-                type="primary",
-                use_container_width=True,
-                disabled=uploaded_file is None,
-            )
-
-    if uploaded_file is None:
-        st.markdown("")
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.markdown(
-                """
-                <div class="step-card">
-                    <div class="step-num">1</div>
-                    <div style="font-weight: 700; margin-bottom: 0.3rem;">Upload Dataset</div>
-                    <div style="font-size: 0.88rem; opacity: 0.78;">
-                        Drop any payment CSV above for instant high-speed profiling with Polars.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with c2:
-            st.markdown(
-                """
-                <div class="step-card">
-                    <div class="step-num">2</div>
-                    <div style="font-weight: 700; margin-bottom: 0.3rem;">Run 7-Dimension Audit</div>
-                    <div style="font-size: 0.88rem; opacity: 0.78;">
-                        Automatically score completeness, uniqueness, accuracy, validity, and more.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with c3:
-            st.markdown(
-                """
-                <div class="step-card">
-                    <div class="step-num">3</div>
-                    <div style="font-weight: 700; margin-bottom: 0.3rem;">Review AI Action Plan</div>
-                    <div style="font-size: 0.88rem; opacity: 0.78;">
-                        Generate tailored CrewAI recommendations and export an executive report.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-    else:
-        try:
-            file_sig = f"{uploaded_file.name}_{uploaded_file.size}"
-            if st.session_state.get("file_sig") != file_sig:
-                with st.spinner("Profiling dataset..."):
-                    df = load_data(uploaded_file)
-                    profile = profile_data(df)
-                    dataset_info = DatasetInfo(
-                        dataset_name=uploaded_file.name,
-                        total_rows=df.height,
-                        columns=df.columns,
-                    )
-                    st.session_state["file_sig"] = file_sig
-                    st.session_state["df"] = df
-                    st.session_state["profile"] = profile
-                    st.session_state["dataset_info"] = dataset_info
-                    st.session_state.pop("results", None)
-                    st.session_state.pop("insights", None)
-
-            df = st.session_state["df"]
-            profile = st.session_state["profile"]
-
-            if run_clicked:
-                with st.spinner("Running Great Expectations validation suite..."):
-                    validation_results = validate_data(df)
-                    overall_score, dimension_scores = calculate_score(validation_results)
-                    result_model = QualityResult(
-                        dataset_name=uploaded_file.name,
-                        overall_score=overall_score,
-                        dimension_scores=dimension_scores,
-                        recommendations=[],
-                    )
-                    st.session_state["results"] = result_model.model_dump()
-                    st.session_state.pop("insights", None)
-
-            total_rows = profile.get("rows", 0)
-            total_cols = profile.get("columns", 0)
-            duplicate_rows = profile.get("duplicate_rows", 0)
-            dup_rate = (duplicate_rows / total_rows * 100) if total_rows else 0.0
-            has_results = "results" in st.session_state
-
-            st.markdown("")
-            k1, k2, k3, k4 = st.columns(4)
-            with k1:
-                render_kpi_card("Total Records", f"{total_rows:,}", uploaded_file.name)
-            with k2:
-                render_kpi_card("Total Columns", f"{total_cols:,}", "Detected schema fields")
-            with k3:
-                dup_label = "No duplicates detected" if duplicate_rows == 0 else f"{dup_rate:.2f}% of dataset"
-                render_kpi_card("Duplicate Rows", f"{duplicate_rows:,}", dup_label)
-            with k4:
-                if has_results:
-                    sc = float(st.session_state["results"]["overall_score"])
-                    render_kpi_card("Overall DQS", f"{sc:.1f} / 100", f"Category: {get_category(sc)}")
-                else:
-                    render_kpi_card("Audit Status", "Ready", "Click Run Quality Analysis")
-
-            st.markdown("")
-
-            tab_score, tab_ai, tab_preview = st.tabs(
-                [
-                    "📊 Quality Scorecard",
-                    "🤖 AI Recommendations",
-                    "🔍 Dataset Preview & Schema",
-                ]
-            )
-
-            with tab_score:
-                if not has_results:
-                    st.info(
-                        "Your dataset is profiled and ready. Click **▶ Run Quality Analysis** above to calculate your seven-dimension Data Quality Score."
-                    )
-                else:
-                    results = st.session_state["results"]
-                    scores = results["dimension_scores"]
-                    score = float(results["overall_score"])
-                    category = get_category(score)
-                    status_label, status_color, pill_class = get_score_style(score)
-
-                    left_col, right_col = st.columns([1.15, 1.85], gap="large")
-
-                    with left_col:
-                        st.markdown(
-                            f"""
-                            <div class="score-card">
-                                <div class="kpi-label">Overall Data Quality Score</div>
-                                <div class="score-number" style="color: {status_color};">
-                                    {score:.1f}<span style="font-size: 1.3rem; opacity: 0.6;">/100</span>
-                                </div>
-                                <span class="status-pill {pill_class}">{category} · {status_label}</span>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-                        st.progress(min(max(score / 100.0, 0.0), 1.0))
-
-                        if scores:
-                            sorted_dims = sorted(scores.items(), key=lambda x: float(x[1]))
-                            weakest_dim, weakest_val = sorted_dims[0]
-                            strongest_dim, strongest_val = sorted_dims[-1]
-                            passing_count = sum(1 for v in scores.values() if float(v) >= 80)
-
-                            st.markdown("")
-                            st.markdown(
-                                f"""
-                                <div class="kpi-card">
-                                    <div class="kpi-label">Executive Highlights</div>
-                                    <div style="font-size: 0.9rem; line-height: 1.8;">
-                                        <strong>Passing Dimensions (≥80%):</strong> {passing_count} of {len(scores)}<br>
-                                        <strong>Strongest Area:</strong> {strongest_dim.replace('_', ' ').title()} ({float(strongest_val):.1f}%)<br>
-                                        <strong>Priority Focus:</strong> {weakest_dim.replace('_', ' ').title()} ({float(weakest_val):.1f}%)
-                                    </div>
-                                </div>
-                                """,
-                                unsafe_allow_html=True,
-                            )
-
-                    with right_col:
-                        st.subheader("Seven-Dimension Performance")
-                        if scores:
-                            st.altair_chart(build_dimension_chart(scores), use_container_width=True)
-
-                    st.markdown("---")
-                    st.subheader("Dimension Breakdown")
-
-                    dim_cols = st.columns(2)
-                    for idx, (dim_name, dim_val) in enumerate(
-                        sorted(scores.items(), key=lambda x: float(x[1]))
-                    ):
-                        val_f = float(dim_val)
-                        d_label, d_color, d_pill = get_score_style(val_f)
-                        bar_width = min(max(val_f, 0.0), 100.0)
-                        with dim_cols[idx % 2]:
-                            st.markdown(
-                                f"""
-                                <div class="dim-card">
-                                    <div class="dim-header">
-                                        <span>{dim_name.replace('_', ' ').title()}</span>
-                                        <span>
-                                            <span style="margin-right: 0.5rem;">{val_f:.1f}%</span>
-                                            <span class="status-pill {d_pill}">{d_label}</span>
-                                        </span>
-                                    </div>
-                                    <div class="dim-bar-track">
-                                        <div class="dim-bar-fill" style="width: {bar_width}%; background: {d_color};"></div>
-                                    </div>
-                                </div>
-                                """,
-                                unsafe_allow_html=True,
-                            )
-
-                    st.markdown("---")
-                    exp1, exp2, _ = st.columns([1.2, 1.2, 2.6])
-                    md_report = build_markdown_report(
-                        uploaded_file.name,
-                        profile,
-                        results,
-                        st.session_state.get("insights"),
-                    )
-                    with exp1:
-                        st.download_button(
-                            "⬇ Download Report (.md)",
-                            data=md_report,
-                            file_name=f"dqs_report_{uploaded_file.name.rsplit('.', 1)[0]}.md",
-                            mime="text/markdown",
-                            use_container_width=True,
-                        )
-                    with exp2:
-                        st.download_button(
-                            "⬇ Download Results (.json)",
-                            data=json.dumps(results, indent=2),
-                            file_name=f"dqs_results_{uploaded_file.name.rsplit('.', 1)[0]}.json",
-                            mime="application/json",
-                            use_container_width=True,
-                        )
-
-            with tab_ai:
-                if not has_results:
-                    st.info("Run the Data Quality Analysis first to unlock AI-powered remediation insights.")
-                else:
-                    results = st.session_state["results"]
-                    scores = results["dimension_scores"]
-                    score = float(results["overall_score"])
-
-                    header_col, btn_col = st.columns([3, 1.1], vertical_alignment="center")
-                    with header_col:
-                        st.subheader("Agentic AI Remediation Plan")
-                        st.caption(
-                            "CrewAI agents analyze your lowest-scoring dimensions and recommend targeted fixes."
-                        )
-                    with btn_col:
-                        ask_ai = st.button(
-                            "✨ Generate AI Insights",
-                            type="primary",
-                            use_container_width=True,
-                        )
-
-                    if ask_ai:
-                        with st.spinner("AI agents are diagnosing quality gaps and drafting recommendations..."):
-                            insights = analyze_quality(scores, score)
-                            st.session_state["insights"] = str(insights)
-
-                    if "insights" in st.session_state:
-                        st.markdown('<div class="ai-panel">', unsafe_allow_html=True)
-                        st.markdown(st.session_state["insights"])
-                        st.markdown("</div>", unsafe_allow_html=True)
-
-                        st.markdown("")
-                        st.download_button(
-                            "⬇ Download Full Executive Report (with AI Insights)",
-                            data=build_markdown_report(
-                                uploaded_file.name,
-                                profile,
-                                results,
-                                st.session_state["insights"],
-                            ),
-                            file_name=f"dqs_full_report_{uploaded_file.name.rsplit('.', 1)[0]}.md",
-                            mime="text/markdown",
-                        )
-                    else:
-                        st.markdown(
-                            """
-                            <div class="kpi-card" style="margin-top: 0.75rem;">
-                                <div style="font-weight: 600; margin-bottom: 0.3rem;">Ready to Analyze</div>
-                                <div style="font-size: 0.88rem; opacity: 0.8;">
-                                    Click <strong>✨ Generate AI Insights</strong> to receive root-cause diagnostics,
-                                    prioritized remediation steps, and data governance recommendations tailored to this score.
-                                </div>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-
-            with tab_preview:
-                prev_col, ctrl_col = st.columns([3, 1], vertical_alignment="center")
-                with prev_col:
-                    st.subheader("Sample Records")
-                with ctrl_col:
-                    preview_rows = st.selectbox(
-                        "Rows to preview",
-                        options=[10, 25, 50, 100],
-                        index=0,
-                    )
-
-                st.dataframe(
-                    df.head(preview_rows).to_pandas(),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                with st.expander("View Column Schema", expanded=False):
-                    schema_df = pd.DataFrame(
-                        [
-                            {"Column Name": col, "Detected Type": str(dtype)}
-                            for col, dtype in df.schema.items()
-                        ]
-                    )
-                    st.dataframe(schema_df, use_container_width=True, hide_index=True)
-
-        except Exception as error:
-            st.error(f"Unable to process dataset: {error}")
-
-
-# ---------------------------------------------------------------------------
-# PAGE 3: About & Methodology
+# PAGE 2: Architecture, Read-Only Guardrails & Calibration Rubric
 # ---------------------------------------------------------------------------
 else:
     st.markdown(
         """
-        <div class="hero-banner">
-            <div class="hero-title">🛡️ About DQS-AI</div>
-            <p class="hero-subtitle">
-                Autonomous read-only Root Cause Analysis for live data platforms plus seven-dimension payment quality auditing.
-            </p>
+        <div class="hero-shell">
+            <div class="hero-title">🏗️ DQS-RCA Architecture & Governance Model</div>
+            <div class="hero-sub">
+                Read-only isolation, ephemeral shadow dry-run verification, deterministic confidence calibration, and hard stop at the human approval gate.
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    st.subheader("1. Read-Only Live Data Platform RCA Workflow")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.markdown(
-            """
-            <div class="step-card">
-                <div class="step-num">1</div>
-                <div style="font-weight: 700; margin-bottom: 0.3rem;">Observe & Detect</div>
-                <div style="font-size: 0.88rem; opacity: 0.8;">
-                    Polars continuously monitors rolling batch baselines on <code>mart_merchant_summary</code> and emits typed Pydantic <code>AbnormalSignal</code> events.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with c2:
-        st.markdown(
-            """
-            <div class="step-card">
-                <div class="step-num">2</div>
-                <div style="font-weight: 700; margin-bottom: 0.3rem;">Read-Only Investigation</div>
-                <div style="font-size: 0.88rem; opacity: 0.8;">
-                    CrewAI agents traverse upstream lineage, query SQLite in strict <code>?mode=ro</code> + <code>PRAGMA query_only=ON</code>, grep ETL logs, and inspect recent deployments.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with c3:
-        st.markdown(
-            """
-            <div class="step-card">
-                <div class="step-num">3</div>
-                <div style="font-weight: 700; margin-bottom: 0.3rem;">Calibrated Diagnosis</div>
-                <div style="font-size: 0.88rem; opacity: 0.8;">
-                    Outputs What / Where / Why, verbatim evidence snippets, ruled-out hypotheses, and confidence deterministically calibrated by independent corroborating sources.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("")
-    st.subheader("2. Seven Quality Dimensions (Static CSV Audit)")
-
-    dimensions_guide = [
-        ("Completeness", "Detects missing, null, or blank values across mandatory transaction fields."),
-        ("Uniqueness", "Identifies duplicate transaction records and redundant keys."),
-        ("Accuracy", "Verifies transaction values conform to expected business and numeric bounds."),
-        ("Consistency", "Checks cross-field alignment and uniform formatting across records."),
-        ("Validity", "Ensures values adhere to accepted formats, categories, and schemas."),
-        ("Timeliness", "Evaluates whether transaction timestamps fall within expected windows."),
-        ("Integrity", "Validates relational consistency between entities such as customer and merchant IDs."),
+    c1, c2, c3, c4 = st.columns(4)
+    stages = [
+        ("01", "Observe & Detect", "Polars reads SQLite via ?mode=ro, tracks rolling batch baselines, and emits typed AbnormalSignals."),
+        ("02", "Investigate & Diagnose", "Agent 1 queries 4 read-only tools; Agent 2 outputs What/Where/Why, evidence & ruled-out hypotheses."),
+        ("03", "Remediation & Shadow Dry-Run", "Agent 3 (0 tools) drafts risks, impact, validation & rollback; an isolated ?mode=ro clone tests the fix and self-destructs."),
+        ("04", "Human Approval Gate", "Hard stop with changes_applied=False, SHA-256 verification across all 4 surfaces & reviewer ledger."),
     ]
-
-    cols = st.columns(2)
-    for idx, (title, desc) in enumerate(dimensions_guide):
-        with cols[idx % 2]:
+    for col, (num, title, desc) in zip([c1, c2, c3, c4], stages):
+        with col:
             st.markdown(
                 f"""
-                <div class="kpi-card" style="margin-bottom: 0.75rem;">
-                    <div style="font-weight: 700; font-size: 0.98rem; margin-bottom: 0.25rem;">{title}</div>
-                    <div style="font-size: 0.86rem; opacity: 0.8;">{desc}</div>
+                <div class="surface-card">
+                    <div class="kpi-label">Stage {num}</div>
+                    <div style="font-weight:800; color:#f8fafc; margin-bottom:0.35rem;">{title}</div>
+                    <div style="font-size:0.86rem; color:#cbd5e1; line-height:1.5;">{desc}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
+
+    st.markdown("### Confidence Calibration Rubric")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {"Audit-Verified Sources": "≥ 3 independent sources", "Range": "85% – 96%", "Level": "High", "Meaning": "Cross-system convergence verified against audit log"},
+                {"Audit-Verified Sources": "2 independent sources", "Range": "65% – 84%", "Level": "Medium", "Meaning": "Partial corroboration; secondary surface missing"},
+                {"Audit-Verified Sources": "1 independent source", "Range": "35% – 64%", "Level": "Low", "Meaning": "Single-source evidence; requires manual checks"},
+                {"Audit-Verified Sources": "0 verified sources", "Range": "15% – 34%", "Level": "Low", "Meaning": "Telemetry gap; agent flags uncertainty"},
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.markdown("### Defense-in-Depth Read-Only Controls")
+    st.markdown(
+        """
+        1. **No Write Tools Defined:** None of the agents has access to mutating API or shell tools; Agents 2 and 3 run with `tools=[]`.
+        2. **SQL Statement Guard (Layer 1):** Only single `SELECT`, `WITH`, or `EXPLAIN` queries pass; comments, stacked queries, and DDL/DML keywords are blocked and logged.
+        3. **Database Engine Lock (Layer 2):** Every live connection opens SQLite via `?mode=ro` URI and executes `PRAGMA query_only = ON`.
+        4. **Isolated Shadow Dry-Run (Layer 3):** Proposed remediation replays run solely on an ephemeral OS temp clone created via SQLite's read-only backup API, then deleted immediately.
+        5. **SHA-256 Composite Snapshot Proof (Layer 4):** All four investigated surfaces (`platform.db`, `lineage.json`, `etl_logs.jsonl`, `deployments.json`) are hashed before and after every run.
+        6. **Separate Governance Ledger:** Reviewer approvals write solely to `approval_decisions.jsonl` and trigger no automated changes.
+        """
+    )
