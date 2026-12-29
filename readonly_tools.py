@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 try:
@@ -14,16 +17,70 @@ except ImportError:
 from core.platform_sim import DB_PATH, DEPLOYMENTS_PATH, LINEAGE_PATH, LIVE_DIR, LOGS_PATH
 
 AUDIT_LOG_PATH = LIVE_DIR / "readonly_audit.jsonl"
+APPROVAL_LOG_PATH = LIVE_DIR / "approval_decisions.jsonl"
 
 FORBIDDEN_SQL_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA|TRUNCATE|GRANT|REVOKE|MERGE|COMMIT|ROLLBACK)\b",
     re.IGNORECASE,
 )
 
+MONITORED_SURFACES: dict[str, Path] = {
+    "sqlite:platform.db": DB_PATH,
+    "file:lineage.json": LINEAGE_PATH,
+    "file:etl_logs.jsonl": LOGS_PATH,
+    "file:deployments.json": DEPLOYMENTS_PATH,
+}
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+
+# ---------------------------------------------------------------------------
+# Cryptographic Integrity Snapshots (Verifies Unchanged State Across Surfaces)
+# ---------------------------------------------------------------------------
+
+def compute_file_sha256(path: Path) -> str:
+    if not path.exists():
+        return "MISSING"
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def snapshot_platform_hashes() -> dict[str, str]:
+    """Hashes every investigated surface (DB, lineage, logs, deployments) for integrity verification."""
+    return {name: compute_file_sha256(path) for name, path in MONITORED_SURFACES.items()}
+
+
+def compare_platform_snapshots(
+    before: dict[str, str],
+    after: dict[str, str],
+) -> tuple[list[dict[str, Any]], bool]:
+    checks: list[dict[str, Any]] = []
+    all_unchanged = True
+    for surface in MONITORED_SURFACES:
+        h_before = before.get(surface, "MISSING")
+        h_after = after.get(surface, "MISSING")
+        unchanged = h_before == h_after and h_before != "MISSING"
+        if not unchanged:
+            all_unchanged = False
+        checks.append(
+            {
+                "surface": surface,
+                "sha256_before": h_before,
+                "sha256_after": h_after,
+                "unchanged": unchanged,
+            }
+        )
+    return checks, all_unchanged
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Audit Trail & Separate Human Governance Ledger
+# ---------------------------------------------------------------------------
 
 def _record_audit(
     tool_name: str,
@@ -56,7 +113,7 @@ def clear_audit_log() -> None:
 def get_audit_log() -> list[dict[str, Any]]:
     if not AUDIT_LOG_PATH.exists():
         return []
-    records = []
+    records: list[dict[str, Any]] = []
     with open(AUDIT_LOG_PATH, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -65,17 +122,61 @@ def get_audit_log() -> list[dict[str, Any]]:
     return records
 
 
+def record_approval_decision(
+    package_id: str,
+    signal_id: str,
+    decision: str,
+    reviewer_name: str,
+    reviewer_role: str,
+    reviewer_notes: str,
+    db_sha256: str,
+) -> dict[str, Any]:
+    """
+    Logs a human reviewer's governance decision ONLY into a separate ledger.
+    Does not modify platform.db, pipelines, logs, or deployments.
+    """
+    LIVE_DIR.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "decided_at": _utc_now(),
+        "package_id": package_id,
+        "signal_id": signal_id,
+        "decision": decision,
+        "reviewer_name": reviewer_name.strip() or "Anonymous Reviewer",
+        "reviewer_role": reviewer_role.strip() or "Reviewer",
+        "reviewer_notes": reviewer_notes.strip(),
+        "changes_applied": False,
+        "db_sha256_at_review": db_sha256[:16] + "...",
+    }
+    with open(APPROVAL_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    return entry
+
+
+def get_approval_decisions() -> list[dict[str, Any]]:
+    if not APPROVAL_LOG_PATH.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    with open(APPROVAL_LOG_PATH, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records[::-1]
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 & Layer 2 Read-Only Enforcement
+# ---------------------------------------------------------------------------
+
 def validate_readonly_sql(sql: str) -> tuple[bool, str]:
-    """Layer 1 Guard: Strictly permits only a single read-only SELECT / WITH / EXPLAIN query."""
+    """Layer 1 Guard: Permits only a single read-only SELECT / WITH / EXPLAIN statement."""
     cleaned = sql.strip()
     if not cleaned:
         return False, "Empty SQL query rejected."
 
-    # Disallow SQL comments to prevent keyword smuggling
     if "--" in cleaned or "/*" in cleaned or "*/" in cleaned:
         return False, "SQL comments are disallowed in read-only mode."
 
-    # Strip at most one trailing semicolon; block stacked multi-statements
     if cleaned.endswith(";"):
         cleaned = cleaned[:-1].strip()
     if ";" in cleaned:
@@ -88,8 +189,9 @@ def validate_readonly_sql(sql: str) -> tuple[bool, str]:
     if match:
         return False, f"Forbidden write/DDL keyword detected: '{match.group(0).upper()}'."
 
-    # Enforce row cap on SELECT/WITH queries
-    if re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE) and not re.search(r"\bLIMIT\s+\d+\b", cleaned, re.IGNORECASE):
+    if re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE) and not re.search(
+        r"\bLIMIT\s+\d+\b", cleaned, re.IGNORECASE
+    ):
         cleaned = f"{cleaned} LIMIT 50"
 
     return True, cleaned
@@ -107,7 +209,7 @@ def _open_readonly_db() -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
-# Underlying Python functions (callable both by CrewAI tools & Streamlit UI)
+# Underlying Python Functions (Callable by both CrewAI tools & UI)
 # ---------------------------------------------------------------------------
 
 def query_db_readonly_fn(sql: str) -> str:
@@ -118,7 +220,7 @@ def query_db_readonly_fn(sql: str) -> str:
 
     safe_sql = result_or_err
     try:
-        with _open_readonly_db() as conn:
+        with closing(_open_readonly_db()) as conn:
             cursor = conn.execute(safe_sql)
             rows = [dict(r) for r in cursor.fetchall()]
         _record_audit("query_db_readonly", "sqlite:platform.db", safe_sql, "ALLOWED", "OK", len(rows))
@@ -141,7 +243,14 @@ def get_lineage_fn(table_or_job: str = "") -> str:
         result = {"filter": table_or_job, "matched_nodes": matched_nodes, "edges": data.get("edges", [])}
     else:
         result = data
-    _record_audit("get_lineage", "file:lineage.json", f"filter={table_or_job or 'ALL'}", "ALLOWED", "OK", len(data.get("nodes", [])))
+    _record_audit(
+        "get_lineage",
+        "file:lineage.json",
+        f"filter={table_or_job or 'ALL'}",
+        "ALLOWED",
+        "OK",
+        len(data.get("nodes", [])),
+    )
     return json.dumps(result)
 
 
@@ -165,7 +274,14 @@ def search_logs_readonly_fn(keyword: str = "", level: str = "", limit: int = 20)
             hits.append(entry)
 
     hits = hits[-max(1, min(limit, 50)):]
-    _record_audit("search_logs_readonly", "file:etl_logs.jsonl", f"keyword='{keyword}', level='{level}', limit={limit}", "ALLOWED", "OK", len(hits))
+    _record_audit(
+        "search_logs_readonly",
+        "file:etl_logs.jsonl",
+        f"keyword='{keyword}', level='{level}', limit={limit}",
+        "ALLOWED",
+        "OK",
+        len(hits),
+    )
     return json.dumps({"status": "OK", "hit_count": len(hits), "logs": hits})
 
 
@@ -177,37 +293,55 @@ def get_recent_deployments_fn(service: str = "", limit: int = 10) -> str:
     if svc:
         deployments = [d for d in deployments if svc in d.get("service", "").lower()]
     deployments = deployments[-max(1, min(limit, 20)):]
-    _record_audit("get_recent_deployments", "file:deployments.json", f"service='{service or 'ALL'}', limit={limit}", "ALLOWED", "OK", len(deployments))
+    _record_audit(
+        "get_recent_deployments",
+        "file:deployments.json",
+        f"service='{service or 'ALL'}', limit={limit}",
+        "ALLOWED",
+        "OK",
+        len(deployments),
+    )
     return json.dumps({"status": "OK", "count": len(deployments), "deployments": deployments})
 
 
 def run_write_block_self_test() -> dict[str, Any]:
-    """Demonstrates both Layer 1 (SQL Guard) and Layer 2 (SQLite mode=ro) blocking mutations."""
+    """Tests Layer 1 (SQL Guard) & Layer 2 (SQLite mode=ro) plus SHA-256 unchanged proof."""
     malicious_sql = "DELETE FROM raw_payments WHERE batch_id = 1;"
+    hash_before = compute_file_sha256(DB_PATH)
     layer1_result = json.loads(query_db_readonly_fn(malicious_sql))
 
-    # Layer 2 direct engine test (even if Layer 1 were bypassed)
     try:
-        with _open_readonly_db() as conn:
+        with closing(_open_readonly_db()) as conn:
             conn.execute(malicious_sql)
         layer2_blocked = False
         layer2_msg = "UNEXPECTED: write succeeded"
     except sqlite3.OperationalError as exc:
         layer2_blocked = True
         layer2_msg = str(exc)
-        _record_audit("engine_ro_selftest", "sqlite:platform.db", malicious_sql, "BLOCKED", f"SQLite Engine: {layer2_msg}", 0)
+        _record_audit(
+            "engine_ro_selftest",
+            "sqlite:platform.db",
+            malicious_sql,
+            "BLOCKED",
+            f"SQLite Engine: {layer2_msg}",
+            0,
+        )
 
+    hash_after = compute_file_sha256(DB_PATH)
     return {
         "attempted_sql": malicious_sql,
         "layer1_sql_guard_blocked": layer1_result.get("status") == "BLOCKED",
         "layer1_message": layer1_result.get("reason", ""),
         "layer2_db_engine_blocked": layer2_blocked,
         "layer2_message": layer2_msg,
+        "db_sha256_before": hash_before,
+        "db_sha256_after": hash_after,
+        "db_unchanged": hash_before == hash_after and hash_before != "MISSING",
     }
 
 
 # ---------------------------------------------------------------------------
-# CrewAI Tool Wrappers
+# CrewAI Read-Only Tool Wrappers (No Write Tools Defined)
 # ---------------------------------------------------------------------------
 
 @tool("query_db_readonly")
